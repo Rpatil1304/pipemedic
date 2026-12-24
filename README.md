@@ -6,7 +6,7 @@
 
 ## 1. What Is This Project About? (In Simple Terms)
 
-Imagine you run an e-commerce company. Every night, automated data pipelines (ETL jobs) copy order, customer, and payment data into a **PostgreSQL** warehouse so business teams can view dashboards the next morning.
+In an e-commerce data platform, automated data pipelines (ETL jobs) copy order, customer, and payment data into a **PostgreSQL** warehouse every night so business teams can view dashboards the next morning.
 
 Suddenly, one morning a dashboard breaks:
 - Half of today's orders show **`NULL` revenue** (null spike),
@@ -217,7 +217,7 @@ Sets up a realistic e-commerce schema (`customers`, `orders`, `order_items`, `st
 
 ## 7. Step-by-Step Build & Verification Plan
 
-Follow these phases in order when you are ready to start implementing:
+Implementation and verification follow these ordered phases:
 
 ### Step 1: Environment & PostgreSQL Setup
 1. Create a Python virtual environment (`python -m venv .venv`) and install dependencies (`psycopg[binary]`, `mcp`, `pydantic`, `chromadb` or `faiss-cpu`, `langchain`, `langgraph`, `langchain-mcp-adapters`, `sqlparse`, `pytest`).
@@ -244,13 +244,13 @@ Follow these phases in order when you are ready to start implementing:
 2. Build the 5-node graph with the conditional retry edge (`max_retries = 3`) and Pydantic `PatchReport` output.
 3. Test all 3 failure scenarios end-to-end and verify self-correction (e.g., intentionally test a scenario where a column mismatch triggers a retry).
 
-### Step 6: Run Evaluation & Polish for Resume
+### Step 6: Run Evaluation & Document Results
 1. Run `src/eval/evaluate.py` across multiple test cases (including edge cases and blocked dangerous SQL).
-2. Capture sample JSON `PatchReport` outputs and latency/pass-rate metrics to showcase in this `README.md` for recruiters.
+2. Capture sample JSON `PatchReport` outputs and latency/pass-rate metrics to document benchmark results in this `README.md`.
 
 ---
 
-## 8. Resume Talking Points (What This Demonstrates)
+## 8. Key Engineering Highlights
 - **Agentic AI Engineering:** Built a stateful **LangGraph** self-healing workflow with bounded retry loops and structured **Pydantic** outputs.
 - **Model Context Protocol (MCP):** Designed a reusable, framework-agnostic **FastMCP** tool server cleanly decoupled from the orchestration layer.
 - **Production Safety & RAG:** Combined metadata-filtered **RAG** runbook retrieval with transactional `BEGIN ... ROLLBACK` SQL dry-runs and AST/rule-based SQL guardrails.
