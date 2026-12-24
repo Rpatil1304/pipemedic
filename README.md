@@ -215,38 +215,49 @@ Sets up a realistic e-commerce schema (`customers`, `orders`, `order_items`, `st
 
 ---
 
-## 7. Step-by-Step Build & Verification Plan
+## 7. How This Project Is Built (Step-by-Step Build & Verification Plan)
+
+### Build Strategy (Bottom-Up Layering)
+The system is constructed bottom-up so each layer can be verified independently before an LLM is connected:
+1. **Database & Failure Sandbox:** Stand up local PostgreSQL via Docker and seed realistic e-commerce tables alongside reproducible data anomalies.
+2. **Standalone MCP Tool Server (`FastMCP`):** Build `mcp_server.py` and `guardrails.py` with pure `psycopg` and SQL parsing (**zero LangChain imports**), then test every tool directly over `stdio`.
+3. **Metadata-Filtered RAG Store:** Author incident post-mortems, `data_dictionary.json`, and `dbt_rules.md`, then embed and index them in `chromadb`/`faiss-cpu` with structured metadata filters.
+4. **LangChain + LangGraph Custom Agent:** Use `langchain` and `langchain-mcp-adapters` (`MultiServerMCPClient`) to bind the MCP tools and structured `Pydantic` (`PatchReport`) output into a custom `LangGraph` state machine with a bounded 3-retry self-correction loop.
+5. **CLI & Evaluation Harness:** Expose a CLI entrypoint (`scripts/run_diagnosis.py`) and an evaluation runner (`src/eval/evaluate.py`) to benchmark accuracy, retry recovery, and latency.
 
 Implementation and verification follow these ordered phases:
 
-### Step 1: Environment & PostgreSQL Setup
-1. Create a Python virtual environment (`python -m venv .venv`) and install dependencies (`psycopg[binary]`, `mcp`, `pydantic`, `chromadb` or `faiss-cpu`, `langchain`, `langgraph`, `langchain-mcp-adapters`, `sqlparse`, `pytest`).
-2. Start a local PostgreSQL instance (e.g., via `docker-compose up -d`) and configure `.env` with `DATABASE_URL`.
+### Step 1: Project Scaffolding, Environment & PostgreSQL Setup
+1. Create project configuration and environment files: `pyproject.toml`, `.env.example`, `docker-compose.yml`, `src/config.py`, and `src/db/connection.py`.
+2. Create a Python virtual environment (`python -m venv .venv`) and install dependencies (`psycopg[binary]`, `mcp`, `pydantic`, `chromadb` or `faiss-cpu`, `langchain`, `langgraph`, `langchain-mcp-adapters`, `sqlparse`, `pytest`).
+3. Start the local PostgreSQL container (`docker-compose up -d`), configure `.env` with `DATABASE_URL` and LLM API keys, and verify database connectivity via `src/db/connection.py`.
 
 ### Step 2: Seed the Database (`seed_db.py`)
-1. Write `src/db/seed_db.py` to create the e-commerce tables and inject the 3 failure scenarios (Null Spike, Duplicate Keys, Schema Drift).
-2. Run `python -m src.db.seed_db` and verify row counts and corrupted rows using `psql` or a quick Python check.
+1. Write `src/db/seed_db.py` to create the e-commerce tables (`customers`, `orders`, `order_items`, `stg_orders_raw`, `stg_payments`) and inject the 3 failure scenarios (Null Spike, Duplicate Keys, Schema Drift).
+2. Run `python -m src.db.seed_db` and verify row counts and injected anomalies using `psql` or a quick Python query check.
 
-### Step 3: Build & Test `mcp_server.py` Standalone (Before LangGraph!)
-1. Implement `src/mcp_server/guardrails.py` and `src/mcp_server/mcp_server.py` using `FastMCP`.
-2. Verify **zero LangChain imports** exist in `src/mcp_server/`.
-3. Test the MCP server locally before wiring up any AI agent:
-   - **Option A (MCP Inspector):** Run `mcp dev src/mcp_server/mcp_server.py` (or `npx @modelcontextprotocol/inspector python src/mcp_server/mcp_server.py`) to interactively invoke all 4 tools in a browser UI.
-   - **Option B (Python MCP Client / Pytest):** Write a small test script using `mcp.ClientSession` over `stdio` to call `get_table_schema("orders")`, `profile_null_distribution("orders", "total_amount")`, `run_explain_query(...)`, and `dry_run_fix_sql(...)`, confirming that `dry_run_fix_sql` leaves the database unchanged after rollback.
+### Step 3: Build & Test `mcp_server.py` Standalone (Before LangGraph)
+1. Implement `src/mcp_server/guardrails.py` (SQL blocklist, unbounded `DELETE`/`UPDATE` rejection, identifier whitelisting) and `src/mcp_server/mcp_server.py` using `FastMCP`.
+2. Verify **zero LangChain imports** exist anywhere in `src/mcp_server/`.
+3. Test guardrails and all 4 MCP tools locally before wiring up the AI agent:
+   - **Unit Tests (`pytest tests/test_guardrails.py`):** Confirm dangerous statements (`DROP`, `TRUNCATE`, unbounded `DELETE`) are blocked and safe queries pass.
+   - **MCP Inspector:** Run `mcp dev src/mcp_server/mcp_server.py` (or `npx @modelcontextprotocol/inspector python src/mcp_server/mcp_server.py`) to interactively invoke all 4 tools in a browser UI.
+   - **Python MCP Client / Integration Tests (`pytest tests/test_mcp_tools.py`):** Use `mcp.ClientSession` over `stdio` to call `get_table_schema("orders")`, `profile_null_distribution("orders", "total_amount")`, `run_explain_query(...)`, and `dry_run_fix_sql(...)`, confirming that `dry_run_fix_sql` leaves PostgreSQL unchanged after `ROLLBACK`.
 
 ### Step 4: Build the RAG Knowledge Base (`rag_pipeline.py`)
-1. Author the 3 historical incident Markdown files (`INC-101`, `INC-102`, `INC-103`), `data_dictionary.json`, and `dbt_rules.md`.
-2. Implement `src/rag/rag_pipeline.py` to chunk, embed, and store them with `incident_id`, `table_name`, and `error_type` metadata.
-3. Verify filtered retrieval returns the exact right runbook for each scenario.
+1. Author the 3 historical incident Markdown files (`INC-101_null_customer_id.md`, `INC-102_duplicate_orders.md`, `INC-103_schema_drift_currency.md`), `data_dictionary.json`, and `dbt_rules.md` under `knowledge_base/`.
+2. Implement `src/rag/rag_pipeline.py` to chunk, embed, and index documents with `incident_id`, `table_name`, and `error_type` metadata.
+3. Verify metadata-filtered retrieval returns the expected runbook for each failure scenario.
 
-### Step 5: Wire Up LangGraph + `MCPAdapter` (`agent_graph.py`)
-1. Connect `agent_graph.py` to `mcp_server.py` via `langchain-mcp-adapters` (`stdio`).
-2. Build the 5-node graph with the conditional retry edge (`max_retries = 3`) and Pydantic `PatchReport` output.
-3. Test all 3 failure scenarios end-to-end and verify self-correction (e.g., intentionally test a scenario where a column mismatch triggers a retry).
+### Step 5: Wire Up Custom LangGraph Agent, LangChain MCP Integration & CLI
+1. Define `PatchReport`, `EvidenceCitation`, and `AgentState` models in `src/agent/schemas.py`.
+2. Implement `src/agent/agent_graph.py`: connect to `mcp_server.py` via `langchain-mcp-adapters` (`stdio`), wire `langchain` LLM calls with structured `Pydantic` output, and build the 5-node `LangGraph` workflow with the conditional retry edge (`max_retries = 3`).
+3. Implement `scripts/run_diagnosis.py` as the CLI entrypoint to trigger diagnosis on a target table/alert.
+4. Run `pytest tests/test_agent_e2e.py` across all 3 failure scenarios and verify self-correction (e.g., intentionally feeding a column mismatch that triggers a retry and recovers within 3 attempts).
 
 ### Step 6: Run Evaluation & Document Results
-1. Run `src/eval/evaluate.py` across multiple test cases (including edge cases and blocked dangerous SQL).
-2. Capture sample JSON `PatchReport` outputs and latency/pass-rate metrics to document benchmark results in this `README.md`.
+1. Run `python -m src.eval.evaluate` across all test scenarios (including edge cases and blocked dangerous SQL).
+2. Capture sample JSON `PatchReport` outputs alongside diagnosis accuracy, first-attempt vs. retry pass rates, and end-to-end latency metrics to document benchmark results in this `README.md`.
 
 ---
 
