@@ -289,6 +289,8 @@ def test_e2e_escalates_when_retries_exhausted():
     assert report.attempts_used == 2
     assert len(report.error_history) == 2
     assert report.requires_human_approval is True
+    assert "orders_copy" in report.escalation_reason or "Original table protection" in report.escalation_reason
+    assert len(report.manual_next_steps) >= 1
 
 
 def test_e2e_general_join_aggregation_query_repair():
@@ -341,6 +343,7 @@ def test_e2e_general_join_aggregation_query_repair():
             "GROUP BY c.customer_id"
         ),
         sql_error='column c.name does not exist',
+        business_rule="Repair SELECT query only (no table mutations)",
         llm=llm,
     )
 
@@ -350,3 +353,4 @@ def test_e2e_general_join_aggregation_query_repair():
     assert "run_diagnostic_query" in report.tool_calls_made
     assert any(c.identifier == "run_diagnostic_query" for c in report.citations)
     assert any(c.source_type in {"runbook", "dbt_rules"} for c in report.citations)
+    assert "Repair SELECT query only" in llm.tool_call_prompts[0][1].content

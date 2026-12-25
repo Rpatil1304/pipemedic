@@ -507,6 +507,8 @@ def dry_run_fix_sql(sql: str) -> dict[str, Any]:
         return {
             "passed": False,
             "blocked_by_guardrail": True,
+            "guardrail_category": check.category,
+            "guidance": check.guidance,
             "error": check.reason,
             "target_tables": check.target_tables,
             "affected_rows": 0,

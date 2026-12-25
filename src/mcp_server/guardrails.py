@@ -68,6 +68,8 @@ class GuardrailResult:
     action: str = ""
     target_tables: list[str] = field(default_factory=list)
     normalized_sql: str = ""
+    category: str = "allowed"
+    guidance: str = ""
 
 
 def validate_identifier(name: str, kind: str = "identifier") -> str:
@@ -285,7 +287,12 @@ def validate_fix_sql(sql: str, require_copy_target: bool = True) -> GuardrailRes
     """Validate candidate fix SQL before dry-run execution inside a rollback transaction."""
     stmt, err = _parse_single_statement(sql)
     if err or stmt is None:
-        return GuardrailResult(allowed=False, reason=err)
+        return GuardrailResult(
+            allowed=False,
+            reason=err,
+            category="syntax_or_multi_stmt",
+            guidance="Provide a single valid PostgreSQL statement without stacked semicolons.",
+        )
 
     masked = _strip_string_literals(stmt)
     blocked = _check_blocked_keywords(masked, BLOCKED_SINGLE_KEYWORDS)
@@ -293,6 +300,11 @@ def validate_fix_sql(sql: str, require_copy_target: bool = True) -> GuardrailRes
         return GuardrailResult(
             allowed=False,
             reason=f"Blocked SQL keyword detected: '{blocked}' is forbidden by safety guardrails.",
+            category="destructive_blocked",
+            guidance=(
+                f"'{blocked}' is restricted from automated execution; a DBA must review and run "
+                "destructive or administrative operations manually."
+            ),
         )
 
     action = _extract_dml_action(stmt)
@@ -301,6 +313,8 @@ def validate_fix_sql(sql: str, require_copy_target: bool = True) -> GuardrailRes
             allowed=False,
             reason=f"Unsupported SQL action '{action or 'UNKNOWN'}'. Allowed: {sorted(ALLOWED_FIX_ACTIONS)}.",
             action=action,
+            category="unsupported_ddl",
+            guidance="Use SELECT, INSERT, UPDATE, DELETE, MERGE, ALTER, or CREATE INDEX on '*_copy' snapshots.",
         )
 
     if action == "CREATE" and not re.match(
@@ -310,6 +324,8 @@ def validate_fix_sql(sql: str, require_copy_target: bool = True) -> GuardrailRes
             allowed=False,
             reason="Only CREATE [UNIQUE] INDEX on '*_copy' tables is allowed for CREATE statements.",
             action=action,
+            category="unsupported_ddl",
+            guidance="Table/view/role creation requires manual DBA migration outside automated dry-runs.",
         )
 
     if action in {"DELETE", "UPDATE"} and not _has_top_level_where(stmt):
@@ -317,6 +333,8 @@ def validate_fix_sql(sql: str, require_copy_target: bool = True) -> GuardrailRes
             allowed=False,
             reason=f"Unbounded {action} blocked: a non-trivial top-level WHERE clause is required.",
             action=action,
+            category="unbounded_mutation",
+            guidance=f"Add an explicit, non-trivial WHERE clause to scope the {action} to affected rows only.",
         )
 
     targets = _extract_mutation_targets(stmt, action) if action in MUTATING_ACTIONS else []
@@ -325,6 +343,8 @@ def validate_fix_sql(sql: str, require_copy_target: bool = True) -> GuardrailRes
             allowed=False,
             reason=f"Could not determine target table for {action} statement.",
             action=action,
+            category="syntax_or_multi_stmt",
+            guidance="Specify an explicit target table in the SQL statement.",
         )
 
     if require_copy_target and action in MUTATING_ACTIONS:
@@ -338,6 +358,11 @@ def validate_fix_sql(sql: str, require_copy_target: bool = True) -> GuardrailRes
                 ),
                 action=action,
                 target_tables=targets,
+                category="original_table_protected",
+                guidance=(
+                    f"Create a snapshot via create_table_snapshot and target "
+                    f"'{non_copy[0]}_copy' for safe dry-run validation."
+                ),
             )
 
     return GuardrailResult(
@@ -346,4 +371,5 @@ def validate_fix_sql(sql: str, require_copy_target: bool = True) -> GuardrailRes
         action=action,
         target_tables=targets,
         normalized_sql=str(stmt).strip(),
+        category="allowed",
     )

@@ -9,9 +9,12 @@ import streamlit as st
 
 from src.agent.agent_graph import run_diagnosis
 from src.agent.schemas import PatchReport
-from src.config import PROJECT_ROOT
+from src.config import PROJECT_ROOT, get_current_database_name
+from src.db.health import check_postgres_health, run_preflight_diagnostics
+from src.db.log_watcher import fetch_recent_pg_errors
 from src.eval.evaluate import run_evaluation
 from src.mcp_server.guardrails import validate_select_sql
+from src.rag.rag_pipeline import RunbookRAGPipeline
 from src.ui.mcp_bridge import (
     build_production_sql,
     fetch_column_samples,
@@ -277,6 +280,8 @@ def _preset_to_view_model(preset_preview: dict[str, Any]) -> dict[str, Any]:
         **preset_preview,
         "is_live": False,
         "dry_run_passed": preset_preview.get("status") == "verified",
+        "escalation_reason": "",
+        "manual_next_steps": [],
         "error_history": [],
         "raw_json": json.dumps(preset_preview, indent=2),
     }
@@ -313,6 +318,8 @@ def _report_to_view_model(report: PatchReport) -> dict[str, Any]:
         "tools": report.tool_calls_made,
         "citations": citations_rows,
         "timings": timings_map,
+        "escalation_reason": report.escalation_reason,
+        "manual_next_steps": report.manual_next_steps,
         "error_history": report.error_history,
         "raw_json": report.model_dump_json(indent=2),
     }
@@ -371,6 +378,149 @@ def init_session_state() -> None:
                 {"scenario": "self_correction_retry_recovery", "diagnosis_correct": True, "attempts_used": 2, "affected_rows": 350, "timings_sec": {"total_sec": 1.76}},
             ],
         }
+    if "feed_include_copy" not in st.session_state:
+        st.session_state.feed_include_copy = False
+    if "feed_auto_refresh" not in st.session_state:
+        st.session_state.feed_auto_refresh = True
+    if "_needs_full_rerun" not in st.session_state:
+        st.session_state._needs_full_rerun = False
+    if "active_workspace_view" not in st.session_state:
+        st.session_state.active_workspace_view = "Diagnose & repair"
+    if "auto_save_kb" not in st.session_state:
+        st.session_state.auto_save_kb = True
+    if "saved_kb_info" not in st.session_state:
+        st.session_state.saved_kb_info = None
+    if "input_policy" not in st.session_state:
+        st.session_state.input_policy = "Auto (follow runbooks & data dictionary)"
+    if "input_custom_policy" not in st.session_state:
+        st.session_state.input_custom_policy = ""
+
+
+def _populate_debugger_inputs(
+    alert_text: str,
+    table_name: str,
+    sql_text: str,
+    error_text: str,
+) -> None:
+    """Load a failed SQL query and error message into the Diagnose & repair inputs."""
+    st.session_state.input_alert = alert_text
+    st.session_state.input_table = table_name
+    st.session_state.input_column = ""
+    st.session_state.input_sql = sql_text
+    st.session_state.input_error = error_text
+    st.session_state.approval_checked = False
+    st.session_state.promotion_result = None
+    st.session_state.repaired_select_result = None
+    st.session_state.saved_kb_info = None
+
+
+def _send_console_error_to_debugger(sql_text: str, error_text: str) -> None:
+    """Callback from Read-only SQL console to open the failing query in Diagnose & repair."""
+    _populate_debugger_inputs(
+        alert_text=f"Fix failing SQL query: {error_text}",
+        table_name="",
+        sql_text=sql_text,
+        error_text=error_text,
+    )
+    st.session_state.active_workspace_view = "Diagnose & repair"
+
+
+def _render_live_error_feed_body() -> None:
+    """Render recent PostgreSQL errors (pgAdmin & other clients) with 1-click load."""
+    with st.card(
+        "Live query error monitor (pgAdmin & database clients)",
+        caption="Reads PostgreSQL server logs directly; click Fix on any failed query to load it above.",
+        icon=":material/notifications_active:",
+    ):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.toggle(
+                "Auto-refresh every 5s",
+                key="feed_auto_refresh",
+            )
+            st.toggle(
+                "Include *_copy dry-run errors",
+                key="feed_include_copy",
+            )
+            st.button(
+                "Refresh log",
+                icon=":material/refresh:",
+                key="btn_refresh_pg_log",
+            )
+
+        feed = fetch_recent_pg_errors(
+            limit=10,
+            include_copy_tables=bool(st.session_state.feed_include_copy),
+        )
+        if not feed.get("enabled"):
+            st.info(feed.get("message", "PostgreSQL logging is disabled."), icon=":material/info:")
+            return
+
+        errors = feed.get("errors", [])
+        if not errors:
+            st.caption(
+                f"Watching `{feed.get('log_file', 'PostgreSQL log')}` — no failed external queries logged yet."
+            )
+            return
+
+        feed_df = pd.DataFrame(
+            [
+                {
+                    "Action": ":material/build: Fix",
+                    "Timestamp": e["timestamp"],
+                    "Table": e["table_name"] or "—",
+                    "Error": e["error"],
+                    "Failed SQL": e["statement"],
+                }
+                for e in errors
+            ]
+        )
+
+        def _on_pick_log_error(entries: list[dict[str, str]]) -> None:
+            click = st.session_state.pg_log_action
+            if click is None:
+                return
+            entry = entries[int(click.row)]
+            err_detail = entry["error"]
+            if entry.get("hint"):
+                err_detail = f"{err_detail}\nHINT: {entry['hint']}"
+            _populate_debugger_inputs(
+                alert_text=f"Fix failed query: {entry['error']}",
+                table_name=entry.get("table_name", ""),
+                sql_text=entry["statement"],
+                error_text=err_detail,
+            )
+            st.session_state._needs_full_rerun = True
+
+        st.dataframe(
+            feed_df,
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Action": st.column_config.ButtonColumn(
+                    "Action",
+                    on_click=_on_pick_log_error,
+                    args=(errors,),
+                    key="pg_log_action",
+                    type="primary",
+                ),
+            },
+            alt="Recent failed SQL queries logged by PostgreSQL from pgAdmin and other database clients",
+        )
+
+    if st.session_state.pop("_needs_full_rerun", False):
+        st.rerun()
+
+
+@st.fragment(run_every="5s")
+def render_live_error_feed_auto() -> None:
+    """Auto-refreshing 5-second fragment for live pgAdmin error monitoring."""
+    _render_live_error_feed_body()
+
+
+@st.fragment
+def render_live_error_feed_manual() -> None:
+    """Manual-refresh fragment for live pgAdmin error monitoring."""
+    _render_live_error_feed_body()
 
 
 def apply_preset() -> None:
@@ -435,18 +585,27 @@ def show_approval_dialog(
             st.rerun()
 
 
-def render_sidebar(live_tables_info: dict[str, Any]) -> None:
-    """Render clean workspace status and safety guarantees in the sidebar."""
+def render_sidebar(live_tables_info: dict[str, Any]) -> str:
+    """Render page navigation, database status, and safety guarantees in the sidebar."""
     with st.sidebar:
         st.title("SchemaPilot", anchor=False)
         st.caption("SQL & Data Pipeline Incident Workbench")
 
+        active_view = st.radio(
+            "Navigation",
+            options=["Diagnose & repair", "Database explorer", "Evaluation metrics"],
+            key="active_workspace_view",
+        )
+
+        st.space("small")
         if "error" in live_tables_info:
             st.badge("Database offline", icon=":material/cloud_off:", color="red")
-            st.caption("Could not reach PostgreSQL.")
+            pg_health = check_postgres_health()
+            st.caption(pg_health.get("message", "Could not reach PostgreSQL."))
         else:
             cnt = int(live_tables_info.get("table_count", 0))
-            st.badge("Database connected", icon=":material/check_circle:", color="green")
+            db_name = get_current_database_name()
+            st.badge(f"Connected: {db_name}", icon=":material/check_circle:", color="green")
             st.caption(f"{cnt} tables available for inspection.")
 
         if st.button("Refresh schema cache", icon=":material/refresh:", width="stretch"):
@@ -459,6 +618,7 @@ def render_sidebar(live_tables_info: dict[str, Any]) -> None:
         st.markdown(":material/replay: Transactional `ROLLBACK` dry-runs")
         st.markdown(":material/verified_user: Mandatory human approval gate")
         st.markdown(":material/lock: Destructive DDL/DML blocked")
+    return active_view
 
 
 def render_hero_banner() -> None:
@@ -477,14 +637,11 @@ def render_hero_banner() -> None:
 
 
 def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
-    """Render Workspace 1: Employee incident submission, agent trace, and approval gate."""
-    st.subheader("Quick incident presets", anchor=False)
-    st.segmented_control(
-        "Choose a sample scenario to autofill inputs",
-        options=list(PRESETS.keys()),
-        key="selected_preset",
-        on_change=apply_preset,
-    )
+    """Render Workspace 1: Live pgAdmin error monitor, input form, report, and approval gate."""
+    if st.session_state.feed_auto_refresh:
+        render_live_error_feed_auto()
+    else:
+        render_live_error_feed_manual()
 
     live_names = [
         f"{t['schema_name']}.{t['table_name']}" if t.get("schema_name", "public") != "public" else t["table_name"]
@@ -494,9 +651,15 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
 
     with st.card(
         "Submit anomaly alert or failing SQL",
-        caption="Describe a pipeline symptom, paste a broken SQL query, or both.",
+        caption="Describe a pipeline symptom, paste a broken SQL query, or load a sample scenario below.",
         icon=":material/troubleshoot:",
     ):
+        st.pills(
+            "Sample scenarios (optional quick-fill)",
+            options=list(PRESETS.keys()),
+            key="selected_preset",
+            on_change=apply_preset,
+        )
         st.text_area(
             "Alert or problem description",
             key="input_alert",
@@ -541,6 +704,40 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
                 placeholder='e.g., column "amount_cents" does not exist',
             )
 
+        policy_options = [
+            "Auto (follow runbooks & data dictionary)",
+            "Backfill missing values from authoritative source table",
+            "Quarantine invalid rows (preserve audit trail; do not delete)",
+            "Deduplicate keeping newest record (ingested_at DESC)",
+            "Normalize or cast drifted columns in place",
+            "Repair SELECT query only (no table mutations)",
+            "Custom business rule...",
+        ]
+        pol_col, custom_col = st.columns(2)
+        with pol_col:
+            st.selectbox(
+                "Remediation policy (optional)",
+                options=policy_options,
+                key="input_policy",
+            )
+        with custom_col:
+            if st.session_state.input_policy == "Custom business rule...":
+                st.text_input(
+                    "Custom business rule",
+                    key="input_custom_policy",
+                    placeholder="e.g., Set status = 'quarantined_missing_customer' when customer_id IS NULL",
+                )
+
+        active_policy = (
+            st.session_state.input_custom_policy.strip()
+            if st.session_state.input_policy == "Custom business rule..."
+            else (
+                ""
+                if st.session_state.input_policy == "Auto (follow runbooks & data dictionary)"
+                else st.session_state.input_policy
+            )
+        )
+
         with st.container(horizontal=True, vertical_alignment="center"):
             with st.container(key="run_diagnosis_btn", width="content"):
                 run_live = st.button(
@@ -554,7 +751,11 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
                 icon=":material/preview:",
                 key="btn_run_offline_preview",
             )
-            st.caption("Validates the proposed SQL safely inside a rollback transaction before approval.")
+            st.toggle(
+                f"Auto-save verified fixes for `{get_current_database_name()}`",
+                key="auto_save_kb",
+            )
+            st.caption("Validates SQL in a rollback transaction; verified fixes are stored in the database knowledge base.")
 
     if run_preview:
         chosen = st.session_state.selected_preset
@@ -565,6 +766,7 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
         st.session_state.approval_checked = False
         st.session_state.promotion_result = None
         st.session_state.repaired_select_result = None
+        st.session_state.saved_kb_info = None
         st.toast("Loaded sample report.", icon=":material/check_circle:")
 
     if run_live:
@@ -584,12 +786,28 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
                         target_column=st.session_state.input_column.strip() or None,
                         failing_sql=st.session_state.input_sql.strip() or None,
                         sql_error=st.session_state.input_error.strip() or None,
+                        business_rule=active_policy or None,
                         max_retries=int(st.session_state.input_retries),
                     )
                     st.session_state.preview_result = _report_to_view_model(report)
                     st.session_state.approval_checked = False
                     st.session_state.promotion_result = None
                     st.session_state.repaired_select_result = None
+                    st.session_state.saved_kb_info = None
+                    if report.dry_run_passed and st.session_state.auto_save_kb:
+                        saved = RunbookRAGPipeline().save_verified_fix(
+                            alert_message=alert_text,
+                            verified_sql=report.verified_sql_patch,
+                            root_cause=report.root_cause,
+                            error_type=report.error_type,
+                            table_name=report.target_table,
+                            database_name=get_current_database_name(),
+                            failing_sql=st.session_state.input_sql.strip(),
+                            error_message=st.session_state.input_error.strip(),
+                            business_rule=active_policy,
+                            affected_rows=report.dry_run_affected_rows,
+                        )
+                        st.session_state.saved_kb_info = saved
                     status.update(
                         label=f"Diagnosis finished ({report.status}, {report.attempts_used} attempt(s))",
                         state="complete" if report.dry_run_passed else "error",
@@ -658,12 +876,50 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
             st.markdown(f"**Root cause:** {res['root_cause']}")
             st.code(res["patch_sql"], language="sql")
 
+            if not res.get("dry_run_passed", True) and res.get("escalation_reason"):
+                steps_md = "\n".join(
+                    f"- {step}" for step in res.get("manual_next_steps", [])
+                )
+                st.error(
+                    f"{res['escalation_reason']}\n\n{steps_md}" if steps_md else res["escalation_reason"],
+                    title="Escalated for manual review",
+                    icon=":material/gpp_maybe:",
+                )
+
             if res.get("error_history"):
                 err_exp = st.expander("Self-correction retry log", icon=":material/history:", on_change="rerun")
                 if err_exp.open:
                     with err_exp:
                         for entry in res["error_history"]:
                             st.caption(entry)
+
+            saved_kb = st.session_state.saved_kb_info
+            if saved_kb:
+                st.success(
+                    f"Saved to knowledge base for database `{saved_kb['database_name']}` "
+                    f"(`{saved_kb['incident_id']}`, {saved_kb['chunks_added']} chunks indexed).",
+                    icon=":material/bookmark_added:",
+                )
+            elif is_live and res.get("dry_run_passed"):
+                if st.button(
+                    f"Save verified fix to `{get_current_database_name()}` knowledge base",
+                    icon=":material/bookmark_add:",
+                    key="btn_manual_save_kb",
+                    width="stretch",
+                ):
+                    st.session_state.saved_kb_info = RunbookRAGPipeline().save_verified_fix(
+                        alert_message=st.session_state.input_alert.strip() or res["summary"],
+                        verified_sql=res["patch_sql"],
+                        root_cause=res["root_cause"],
+                        error_type=res["error_type"],
+                        table_name=res["target_table"],
+                        database_name=get_current_database_name(),
+                        failing_sql=st.session_state.input_sql.strip(),
+                        error_message=st.session_state.input_error.strip(),
+                        business_rule=active_policy,
+                        affected_rows=int(res.get("affected_rows", 0)),
+                    )
+                    st.rerun()
 
             is_select_patch = validate_select_sql(res["patch_sql"]).allowed
 
@@ -797,9 +1053,12 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
 def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
     """Render Workspace 2: Live PostgreSQL explorer."""
     if "error" in live_tables_info:
+        pg_health = check_postgres_health()
+        steps_md = "\n".join(f"- `{s}`" for s in pg_health.get("fix_steps", []))
         st.error(
-            f"Could not connect to PostgreSQL: {live_tables_info['error']}",
-            title="Database unavailable",
+            f"{pg_health.get('message', live_tables_info['error'])}\n\n"
+            + (f"**How to fix:**\n{steps_md}" if steps_md else ""),
+            title=f"Database unavailable ({pg_health.get('category', 'connection_error')})",
             icon=":material/error:",
         )
         return
@@ -991,6 +1250,13 @@ def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
                     title=f"{prefix}{detail}",
                     icon=":material/gpp_bad:",
                 )
+                if not sql_res.get("blocked_by_guardrail"):
+                    st.button(
+                        "Send failing query to AI debugger",
+                        icon=":material/build:",
+                        on_click=_send_console_error_to_debugger,
+                        args=(sql_input, sql_res.get("error", "")),
+                    )
             else:
                 st.success(
                     f"Returned {sql_res.get('row_count_returned', 0)} row(s) in read-only mode.",
@@ -1003,6 +1269,22 @@ def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
                         width="stretch",
                         alt="Result rows returned by read-only diagnostic SELECT query",
                     )
+
+    diag_exp = st.expander("System health & pre-flight diagnostics", icon=":material/monitor_heart:", on_change="rerun")
+    if diag_exp.open:
+        with diag_exp:
+            diag = run_preflight_diagnostics()
+            pg = diag["postgres"]
+            kb = diag["knowledge_base"]
+            llm_info = diag["llm"]
+            c1, c2, c3 = st.columns(3)
+            c1.metric("PostgreSQL", "Online" if pg["ok"] else "Offline", f"{pg.get('table_count', 0)} tables", border=True, height="stretch")
+            c2.metric("Knowledge base", f"{kb['runbook_count']} runbooks", "Vector index ready" if kb["vector_index_present"] else "Builds on first run", border=True, height="stretch")
+            c3.metric("AI credentials", "Configured" if llm_info["ok"] else "Missing key", "Ready" if llm_info["ok"] else "Check .env", border=True, height="stretch")
+            for warn in pg.get("warnings", []):
+                st.warning(warn)
+            if not llm_info["ok"]:
+                st.warning(llm_info["message"])
 
 
 def render_evaluation_dashboard() -> None:
@@ -1137,17 +1419,9 @@ def main() -> None:
     except Exception as exc:
         live_tables_info = {"error": str(exc), "tables": []}
 
-    render_sidebar(live_tables_info)
+    active_view = render_sidebar(live_tables_info)
     render_hero_banner()
-
     st.space("small")
-    active_view = st.segmented_control(
-        "Workspace view",
-        options=["Diagnose & repair", "Database explorer", "Evaluation metrics"],
-        default="Diagnose & repair",
-        label_visibility="collapsed",
-        key="active_workspace_view",
-    )
 
     if active_view == "Diagnose & repair":
         render_diagnose_workspace(live_tables_info)

@@ -44,6 +44,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional observed PostgreSQL error message / traceback.",
     )
     parser.add_argument(
+        "--policy",
+        default=None,
+        dest="business_rule",
+        help="Optional business remediation policy (e.g. 'Quarantine NULL rows instead of deleting').",
+    )
+    parser.add_argument(
         "--max-retries",
         type=int,
         default=None,
@@ -67,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         target_column=args.column,
         failing_sql=args.failing_sql,
         sql_error=args.sql_error,
+        business_rule=args.business_rule,
         max_retries=args.max_retries,
     )
 

@@ -26,7 +26,8 @@ from src.agent.schemas import (
     EvidenceCitation,
     PatchReport,
 )
-from src.config import PROJECT_ROOT, get_settings
+from src.config import PROJECT_ROOT, get_current_database_name, get_settings
+from src.db.health import check_postgres_health
 from src.rag.rag_pipeline import RunbookRAGPipeline
 
 
@@ -82,28 +83,37 @@ def build_default_llm() -> BaseChatModel:
     """Create the configured chat model (Gemini or OpenAI) from settings."""
     settings = get_settings()
     provider = settings.llm_provider.strip().lower()
+    google_key = settings.google_api_key.strip()
+    openai_key = settings.openai_api_key.strip()
+    has_google = bool(google_key and not google_key.startswith("your-"))
+    has_openai = bool(openai_key and not openai_key.startswith("your-"))
+
+    # If openai is still selected with a placeholder key while Gemini key is set, use Gemini.
+    if provider == "openai" and not has_openai and has_google:
+        provider = "gemini"
+        model_name = "gemini-2.5-flash" if settings.llm_model.startswith("gpt-") else settings.llm_model
+    else:
+        model_name = settings.llm_model
 
     if provider in {"gemini", "google", "google_genai"}:
-        key = settings.google_api_key.strip()
-        if not key or key.startswith("your-"):
+        if not has_google:
             raise ValueError(
                 "GOOGLE_API_KEY is not configured in .env. Set a valid Gemini API key before running the LLM agent."
             )
         return ChatGoogleGenerativeAI(
-            model=settings.llm_model,
-            google_api_key=key,
+            model=model_name,
+            google_api_key=google_key,
             temperature=0,
         )
 
     if provider == "openai":
-        key = settings.openai_api_key.strip()
-        if not key or key.startswith("your-"):
+        if not has_openai:
             raise ValueError(
                 "OPENAI_API_KEY is not configured in .env. Set a valid OpenAI API key before running the LLM agent."
             )
         return ChatOpenAI(
-            model=settings.llm_model,
-            api_key=key,
+            model=model_name,
+            api_key=openai_key,
             temperature=0,
         )
 
@@ -131,6 +141,10 @@ def _build_initial_user_message(state: AgentState) -> str:
         parts.append(f"FAILING SQL:\n{state['failing_sql']}")
     if state.get("sql_error"):
         parts.append(f"OBSERVED DATABASE ERROR:\n{state['sql_error']}")
+    if state.get("business_rule"):
+        parts.append(
+            f"BUSINESS POLICY / REMEDIATION PREFERENCE (MUST FOLLOW):\n{state['business_rule']}"
+        )
 
     parts.append(f"=== RETRIEVED RUNBOOKS & EXPECTED SCHEMAS (RAG) ===\n{rag_section}")
     return "\n\n".join(parts)
@@ -181,11 +195,14 @@ def build_agent_graph(
             query_parts.append(state["sql_error"] or "")
         if state.get("failing_sql"):
             query_parts.append(state["failing_sql"] or "")
+        if state.get("business_rule"):
+            query_parts.append(state["business_rule"] or "")
         query_text = "\n".join(p for p in query_parts if p)
 
         hits = rag.retrieve(
             query=query_text,
             table_name=state.get("target_table") or None,
+            database_name=get_current_database_name(),
             include_global_fallback=True,
             top_k=5,
         )
@@ -453,6 +470,24 @@ def build_agent_graph(
             timings.get("llm_reasoning_sec", 0.0) + (time.perf_counter() - t0), 4
         )
 
+        escalation_reason = ""
+        manual_next_steps: list[str] = []
+        if not passed:
+            escalation_reason = str(
+                dry_run.get("error")
+                or (state.get("error_history") or ["Dry-run validation did not pass."])[-1]
+            )
+            if dry_run.get("guidance"):
+                manual_next_steps.append(str(dry_run["guidance"]))
+            if dry_run.get("blocked_by_guardrail"):
+                manual_next_steps.append(
+                    "Review safety policy restrictions before running administrative or destructive SQL manually."
+                )
+            else:
+                manual_next_steps.append(
+                    "Inspect the PostgreSQL error history and table schema, then adjust the SQL manually before running."
+                )
+
         report = PatchReport(
             incident_summary=summary.incident_summary,
             root_cause=summary.root_cause_diagnosis,
@@ -466,6 +501,8 @@ def build_agent_graph(
             attempts_used=max(int(state.get("attempts_used", 1)), 1),
             status="verified" if passed else "escalated_to_human",
             requires_human_approval=True,
+            escalation_reason=escalation_reason,
+            manual_next_steps=manual_next_steps,
             error_history=state.get("error_history", []),
             tool_calls_made=state.get("tool_calls_made", []),
             timings_sec=timings,
@@ -493,6 +530,7 @@ async def arun_diagnosis(
     target_column: str | None = None,
     failing_sql: str | None = None,
     sql_error: str | None = None,
+    business_rule: str | None = None,
     max_retries: int | None = None,
     llm: Any | None = None,
     rag_pipeline: RunbookRAGPipeline | None = None,
@@ -500,6 +538,13 @@ async def arun_diagnosis(
     """Run the generalized SchemaPilot tool-calling diagnosis over MCP stdio."""
     t_start = time.perf_counter()
     settings = get_settings()
+    pg_health = check_postgres_health(settings.database_url)
+    if not pg_health["ok"]:
+        fixes = " | ".join(pg_health.get("fix_steps", []))
+        raise ConnectionError(
+            f"{pg_health['message']} Next steps: {fixes}" if fixes else pg_health["message"]
+        )
+
     active_llm = llm or build_default_llm()
     retries = settings.max_retries if max_retries is None else max_retries
 
@@ -529,6 +574,7 @@ async def arun_diagnosis(
             "target_column": target_column.strip().lower() if target_column else None,
             "failing_sql": failing_sql.strip() if failing_sql else None,
             "sql_error": sql_error.strip() if sql_error else None,
+            "business_rule": business_rule.strip() if business_rule else None,
             "messages": [],
             "tool_calls_made": [],
             "tool_observations": [],
@@ -553,6 +599,7 @@ def run_diagnosis(
     target_column: str | None = None,
     failing_sql: str | None = None,
     sql_error: str | None = None,
+    business_rule: str | None = None,
     max_retries: int | None = None,
     llm: Any | None = None,
     rag_pipeline: RunbookRAGPipeline | None = None,
@@ -565,6 +612,7 @@ def run_diagnosis(
             target_column=target_column,
             failing_sql=failing_sql,
             sql_error=sql_error,
+            business_rule=business_rule,
             max_retries=max_retries,
             llm=llm,
             rag_pipeline=rag_pipeline,

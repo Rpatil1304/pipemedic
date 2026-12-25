@@ -59,6 +59,8 @@ class PatchReport(BaseModel):
     attempts_used: int = Field(ge=1)
     status: Literal["verified", "escalated_to_human"]
     requires_human_approval: bool = True
+    escalation_reason: str = ""
+    manual_next_steps: list[str] = Field(default_factory=list)
     error_history: list[str] = Field(default_factory=list)
     tool_calls_made: list[str] = Field(default_factory=list)
     timings_sec: dict[str, float] = Field(default_factory=dict)
@@ -72,6 +74,7 @@ class AgentState(TypedDict, total=False):
     target_column: str | None
     failing_sql: str | None
     sql_error: str | None
+    business_rule: str | None
     snapshot_table: str
     retrieved_runbooks: list[dict[str, Any]]
     messages: Annotated[list[BaseMessage], add]

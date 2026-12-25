@@ -116,3 +116,17 @@ def test_identifier_validation():
     assert validate_identifier("orders_copy") == "orders_copy"
     with pytest.raises(ValueError):
         validate_identifier("orders; DROP TABLE orders;")
+
+
+def test_guardrail_categories_and_guidance():
+    drop_res = validate_fix_sql("DROP TABLE orders_copy;", require_copy_target=True)
+    assert drop_res.category == "destructive_blocked"
+    assert "DBA" in drop_res.guidance
+
+    orig_res = validate_fix_sql("UPDATE orders SET total_amount = 1 WHERE order_id = 1;", require_copy_target=True)
+    assert orig_res.category == "original_table_protected"
+    assert "orders_copy" in orig_res.guidance
+
+    unbounded_res = validate_fix_sql("DELETE FROM orders_copy;", require_copy_target=True)
+    assert unbounded_res.category == "unbounded_mutation"
+    assert "WHERE" in unbounded_res.guidance

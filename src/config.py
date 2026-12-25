@@ -1,8 +1,8 @@
 """Central configuration loader for SchemaPilot (pipemedic)."""
 
-from functools import lru_cache
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
@@ -50,7 +50,14 @@ class Settings(BaseModel):
     )
 
 
-@lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Return a cached Settings instance."""
+    """Load fresh Settings from environment variables and .env."""
+    load_dotenv(PROJECT_ROOT / ".env", override=True)
     return Settings()
+
+
+def get_current_database_name() -> str:
+    """Extract the active PostgreSQL database name from `DATABASE_URL`."""
+    parsed = urlparse(get_settings().database_url)
+    db_name = parsed.path.lstrip("/").strip().lower()
+    return db_name or "pipemedic"
