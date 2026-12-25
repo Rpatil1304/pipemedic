@@ -1,0 +1,39 @@
+# Python virtual environments
+venv/
+.venv/
+env/
+
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local vector store / RAG index artifacts
+.chroma_db/
+chroma_db/
+faiss_index/
+
+# Logs & test coverage artifacts
+*.log
+.coverage
+htmlcov/
+
+# Build / packaging
+build/
+dist/
+*.egg-info/
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

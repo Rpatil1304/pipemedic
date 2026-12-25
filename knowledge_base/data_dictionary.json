@@ -1,0 +1,68 @@
+{
+  "database": "pipemedic",
+  "schema": "public",
+  "tables": {
+    "customers": {
+      "description": "Master customer dimension table.",
+      "primary_key": "customer_id",
+      "columns": {
+        "customer_id": { "type": "integer", "nullable": false },
+        "email": { "type": "character varying", "nullable": false, "unique": true },
+        "full_name": { "type": "character varying", "nullable": false },
+        "country": { "type": "character varying", "nullable": false },
+        "created_at": { "type": "timestamp without time zone", "nullable": false }
+      }
+    },
+    "orders": {
+      "description": "Core e-commerce order fact table.",
+      "primary_key": "order_id",
+      "business_key": "external_order_ref",
+      "columns": {
+        "order_id": { "type": "integer", "nullable": false },
+        "external_order_ref": { "type": "character varying", "nullable": false, "expected_unique": true },
+        "customer_id": { "type": "integer", "nullable": false, "foreign_key": "customers.customer_id" },
+        "order_date": { "type": "date", "nullable": false },
+        "status": { "type": "character varying", "nullable": false },
+        "total_amount": { "type": "numeric", "nullable": false, "rule": "Must equal SUM(quantity * unit_price) from order_items" },
+        "currency": { "type": "character varying", "nullable": false, "default": "USD" },
+        "ingested_at": { "type": "timestamp without time zone", "nullable": false }
+      }
+    },
+    "order_items": {
+      "description": "Order line-item breakdown used as source of truth for order totals.",
+      "primary_key": "item_id",
+      "columns": {
+        "item_id": { "type": "integer", "nullable": false },
+        "order_id": { "type": "integer", "nullable": false, "foreign_key": "orders.order_id" },
+        "sku": { "type": "character varying", "nullable": false },
+        "product_name": { "type": "character varying", "nullable": false },
+        "quantity": { "type": "integer", "nullable": false },
+        "unit_price": { "type": "numeric", "nullable": false }
+      }
+    },
+    "stg_orders_raw": {
+      "description": "Raw landing table from checkout service.",
+      "primary_key": "raw_id",
+      "columns": {
+        "raw_id": { "type": "integer", "nullable": false },
+        "external_order_ref": { "type": "character varying", "nullable": false },
+        "customer_id": { "type": "integer", "nullable": false },
+        "order_date": { "type": "date", "nullable": false },
+        "total_amount": { "type": "numeric", "nullable": false },
+        "source_system": { "type": "character varying", "nullable": false },
+        "ingested_at": { "type": "timestamp without time zone", "nullable": false }
+      }
+    },
+    "stg_payments": {
+      "description": "Canonical expected schema for staging payment records.",
+      "primary_key": "payment_id",
+      "columns": {
+        "payment_id": { "type": "integer", "nullable": false },
+        "external_order_ref": { "type": "character varying", "nullable": false },
+        "amount_cents": { "type": "integer", "nullable": false, "note": "Expected integer cents; drift often sends string '$49.99' under column 'amount'" },
+        "payment_status": { "type": "character varying", "nullable": false, "note": "Expected values: captured, pending, failed; drift often renames to 'status_code'" },
+        "paid_at": { "type": "timestamp without time zone", "nullable": false }
+      }
+    }
+  }
+}
