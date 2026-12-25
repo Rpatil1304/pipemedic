@@ -54,20 +54,63 @@ flowchart TD
 
 ---
 
-## 4. Tech Stack
+## 4. Tech Stack (In Simple Language)
 
-| Layer | Technology | Purpose |
+| Part of the App | Tool / Library Used | What It Does (Plain English) |
 | :--- | :--- | :--- |
-| **Language** | Python 3.11+ | Core backend, MCP server, RAG, and agent orchestration |
-| **Database** | PostgreSQL 15+ (via Docker or local install) | Stores e-commerce analytics tables & simulated pipeline failures |
-| **DB Driver** | `psycopg` (v3) | Executes metadata queries, profiling SQL, `EXPLAIN`, diagnostic reads, and rollback transactions |
-| **MCP Server** | `mcp` (`FastMCP`) | Standalone tool server exposing 8 deterministic database tools (zero LangChain imports) |
-| **RAG & Vector Store** | `chromadb` (`ONNXMiniLM_L6_V2`) | Indexes Markdown/JSON runbooks with metadata filtering (`incident_id`, `table_name`, `error_type`) + global fallback |
-| **Orchestration & LLM** | `langchain` + `langgraph` + `langchain-mcp-adapters` + `langchain-google-genai` / `langchain-openai` | Connects to `mcp_server.py` via `stdio` and runs the Gemini/OpenAI tool-calling self-correction loop |
-| **Data Validation** | `pydantic` (v2) | Enforces structured JSON Patch Report output and tool schemas |
-| **SQL Safety Parsing** | `sqlparse` (plus regex rules) | Statement validation to block `DROP`, `TRUNCATE`, unbounded `DELETE`/`UPDATE`, and original-table writes |
-| **Web UI** | `streamlit` (`>=1.57`) | Interactive incident debugger, schema explorer, and evaluation dashboard (`app.py`) |
-| **Testing & Eval** | `pytest` + custom evaluation harness | Unit tests (24), MCP + E2E tests (12), and accuracy/latency/pass-rate benchmarks |
+| **Core Language** | Python 3.11+ | Runs the backend, AI workflow, database tools, and web UI |
+| **Database** | PostgreSQL 15+ (local install or Docker) | Stores the e-commerce tables (`orders`, `customers`, `stg_payments`, etc.) |
+| **Database Connector** | `psycopg` (v3) | Connects Python to PostgreSQL to inspect schemas and test SQL inside rollback transactions |
+| **Database Tool Server (MCP)** | `mcp` (`FastMCP`) | Gives the AI 8 safe, read/dry-run database tools instead of raw database access |
+| **Knowledge Search (RAG)** | `chromadb` + `tokenizers` (`<1.0.0`) + local ONNX MiniLM embeddings | Searches past incident post-mortems, expected schemas, and SQL rules |
+| **AI Agent & Models** | `langchain` + `langgraph` + `langchain-mcp-adapters` + `langchain-google-genai` (Gemini) / `langchain-openai` | Lets Gemini (or OpenAI) decide which tools to call, write SQL fixes, and retry up to 3 times if SQL fails |
+| **SQL Safety Checker** | `sqlparse` + custom rules | Blocks dangerous queries (`DROP`, `TRUNCATE`, `DELETE` without `WHERE`, writes to production tables) |
+| **Structured Output** | `pydantic` (v2) | Forces the final report into a clean, predictable format (`PatchReport`) |
+| **Web Interface** | `streamlit` (`>=1.57`) | Provides the browser dashboard (`app.py`) for employees to diagnose issues, browse tables, and run benchmarks |
+| **Testing & Benchmarks** | `pytest` + `src/eval/evaluate.py` | Unit tests (26), MCP & end-to-end tests (12), and accuracy/latency/safety scoring |
+
+---
+
+### Required Parameters & Settings (`.env`, Web UI, and CLI)
+
+#### A. Environment File (`.env`)
+Copy `.env.example` to `.env` in the project root and set these values:
+
+| Parameter | Required? | Default Value | Plain-English Meaning |
+| :--- | :--- | :--- | :--- |
+| `DATABASE_URL` | **Required** | `postgresql://postgres:postgres@localhost:5432/pipemedic` | Connection string for your PostgreSQL database (`username:password@host:port/dbname`) |
+| `LLM_PROVIDER` | **Required** | `gemini` | Which AI provider to use: `"gemini"` or `"openai"` |
+| `LLM_MODEL` | **Required** | `gemini-2.5-flash` | Model name to run (e.g., `gemini-2.5-flash` for Gemini, or `gpt-4o-mini` for OpenAI) |
+| `GOOGLE_API_KEY` | **Required** *(if using Gemini)* | — | Your Google Gemini API key (only needed when running live AI diagnosis/benchmarks) |
+| `OPENAI_API_KEY` | Optional *(required only if `LLM_PROVIDER=openai`)* | — | Your OpenAI API key if you switch `LLM_PROVIDER` to `openai` |
+| `MCP_TRANSPORT` | Optional | `stdio` | How the agent talks to the MCP tool server (`stdio` starts it automatically) |
+| `RAG_PERSIST_DIR` | Optional | `.chroma_db` | Folder where the indexed runbook vectors are saved locally |
+| `MAX_RETRIES` | Optional | `3` | Maximum number of times the AI can retry fixing broken SQL after a PostgreSQL error |
+
+#### B. Web UI Inputs (`streamlit run app.py`)
+When an employee opens the **Diagnose & repair** tab:
+
+| Field | Required? | What to Enter |
+| :--- | :--- | :--- |
+| **Alert or problem description** | **Required** | Plain-English description of what broke (e.g., *"Today's orders have NULL total_amount"*) |
+| **Target table** | Optional | Table name if known (e.g., `orders`, `stg_payments`). Leave blank to let the AI discover tables automatically |
+| **Target column** | Optional | Specific column to inspect first (e.g., `total_amount`) |
+| **Failing SQL query** | Optional | Paste a broken `SELECT`, `JOIN`, `UPDATE`, or `DELETE` query if you want the AI to repair it |
+| **Observed PostgreSQL error** | Optional | Paste the database error message (e.g., `column "amount_cents" does not exist`) |
+| **Max retries** | Optional (default `3`) | Slider from `1` to `5` controlling how many self-correction attempts are allowed |
+
+#### C. Command-Line Parameters (`scripts/run_diagnosis.py` & `src/eval/evaluate.py`)
+- **Diagnosis CLI (`python scripts/run_diagnosis.py`):**
+  - `--alert "..."` (**Required**) — Problem or symptom description
+  - `--table orders` (Optional) — Target table name
+  - `--column total_amount` (Optional) — Target column name
+  - `--sql "SELECT ..."` (Optional) — Broken SQL query to fix
+  - `--error "..."` (Optional) — PostgreSQL error text
+  - `--max-retries 3` (Optional) — Retry limit override
+  - `--json` (Optional) — Output raw JSON only
+- **Evaluation CLI (`python -m src.eval.evaluate`):**
+  - `--offline` (Optional) — Runs deterministic simulated benchmark (0 AI API calls)
+  - `--live` (Optional) — Runs benchmark using your live Gemini/OpenAI key from `.env`
 
 ---
 
@@ -116,6 +159,7 @@ pipemedic/
 │
 ├── tests/
 │   ├── test_guardrails.py           # Unit tests for SQL blocker rules & zero-LangChain check (24 tests)
+│   ├── test_ui_helpers.py           # Unit tests for UI production-promotion guardrails (2 tests)
 │   ├── test_mcp_tools.py            # Integration tests for all 8 MCP tools against Postgres (6 tests)
 │   └── test_agent_e2e.py            # End-to-end tool-calling & retry tests (6 tests)
 │
