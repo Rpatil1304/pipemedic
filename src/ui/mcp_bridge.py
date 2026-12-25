@@ -5,13 +5,17 @@ Zero LLM/Gemini calls — invokes only deterministic FastMCP read tools over std
 
 import asyncio
 import json
+import re
 import sys
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+import psycopg
 
 from src.config import PROJECT_ROOT
+from src.db.connection import get_connection
+from src.mcp_server.guardrails import validate_fix_sql
 
 
 def _server_params() -> StdioServerParameters:
@@ -86,3 +90,68 @@ def run_readonly_sql(sql: str, max_rows: int = 20) -> dict[str, Any]:
             {"sql": sql, "max_rows": max_rows},
         )
     )
+
+
+def build_production_sql(
+    verified_sql: str, snapshot_table: str, target_table: str
+) -> str:
+    """Rewrite a dry-run *_copy patch to target the original production table."""
+    clean_snap = snapshot_table.strip()
+    clean_target = target_table.strip()
+    if "." in clean_snap:
+        clean_snap = clean_snap.split(".")[-1]
+    if "." in clean_target:
+        clean_target = clean_target.split(".")[-1]
+    if not clean_snap and clean_target and clean_target != "unknown":
+        clean_snap = f"{clean_target}_copy"
+    if not clean_snap or not clean_target:
+        return verified_sql.strip()
+    return re.sub(
+        rf"\b{re.escape(clean_snap)}\b",
+        clean_target,
+        verified_sql.strip(),
+        flags=re.IGNORECASE,
+    )
+
+
+def promote_verified_patch(prod_sql: str) -> dict[str, Any]:
+    """Execute a human-approved patch against PostgreSQL after guardrail checks."""
+    check = validate_fix_sql(prod_sql, require_copy_target=False)
+    if not check.allowed:
+        return {
+            "promoted": False,
+            "blocked_by_guardrail": True,
+            "error": check.reason,
+        }
+
+    if check.action == "SELECT":
+        return {
+            "promoted": False,
+            "blocked_by_guardrail": False,
+            "error": "SELECT queries are read-only and do not mutate production tables.",
+        }
+
+    clean_sql = check.normalized_sql.rstrip(";")
+    with get_connection(autocommit=False) as conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '15000'")
+                cur.execute(clean_sql)
+                affected_rows = max(int(cur.rowcount), 0)
+            conn.commit()
+        except psycopg.Error as exc:
+            conn.rollback()
+            return {
+                "promoted": False,
+                "blocked_by_guardrail": False,
+                "error": str(exc).strip(),
+                "sqlstate": exc.sqlstate,
+            }
+
+    return {
+        "promoted": True,
+        "blocked_by_guardrail": False,
+        "action": check.action,
+        "target_tables": check.target_tables,
+        "affected_rows": affected_rows,
+    }

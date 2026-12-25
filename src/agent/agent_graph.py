@@ -245,8 +245,11 @@ def build_agent_graph(
             if tool_obj is None:
                 parsed = {"error": f"Unknown MCP tool '{name}'."}
             else:
-                raw_out = await tool_obj.ainvoke(args)
-                parsed = _parse_tool_output(raw_out)
+                try:
+                    raw_out = await tool_obj.ainvoke(args)
+                    parsed = _parse_tool_output(raw_out)
+                except Exception as exc:
+                    parsed = {"error": f"Tool execution error for '{name}': {exc}"}
 
             observations.append({"tool": name, "args": args, "result": parsed})
 
@@ -332,14 +335,30 @@ def build_agent_graph(
             f"Dry-Run Passed: {passed}\n"
             f"Error History: {state.get('error_history', [])}"
         )
-        summary: DiagnosisSummary = await structured_llm.ainvoke(
-            [
-                SystemMessage(
-                    content="Extract an accurate DiagnosisSummary grounded strictly in the observed tool outputs."
-                ),
-                HumanMessage(content=summary_prompt),
-            ]
-        )
+        summary_result: Any = None
+        try:
+            summary_result = await structured_llm.ainvoke(
+                [
+                    SystemMessage(
+                        content="Extract an accurate DiagnosisSummary grounded strictly in the observed tool outputs."
+                    ),
+                    HumanMessage(content=summary_prompt),
+                ]
+            )
+        except Exception:
+            summary_result = None
+
+        if isinstance(summary_result, DiagnosisSummary):
+            summary = summary_result
+        else:
+            summary = DiagnosisSummary(
+                incident_summary=state["alert_message"],
+                error_type="unknown",
+                root_cause_diagnosis=last_ai_text or "See supporting evidence and dry-run log.",
+                verified_sql_patch=state.get("last_proposed_sql", ""),
+                target_table=state.get("target_table") or "",
+                snapshot_table=state.get("snapshot_table") or "",
+            )
 
         citations: list[EvidenceCitation] = []
         seen_ids: set[str] = set()

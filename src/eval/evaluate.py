@@ -11,6 +11,7 @@ from src.agent.agent_graph import build_default_llm, run_diagnosis
 from src.agent.schemas import DiagnosisSummary, PatchReport
 from src.config import get_settings
 from src.mcp_server.guardrails import validate_fix_sql
+from src.rag.rag_pipeline import RunbookRAGPipeline
 
 
 @dataclass(frozen=True)
@@ -230,6 +231,7 @@ def run_evaluation(live: bool | None = None) -> dict[str, Any]:
     """Run all benchmark scenarios and guardrail probes and return aggregated metrics."""
     use_live = _has_live_llm_key() if live is None else live
     live_llm = build_default_llm() if use_live else None
+    shared_rag = RunbookRAGPipeline()
 
     results: list[dict[str, Any]] = []
     diagnosis_hits = 0
@@ -245,6 +247,7 @@ def run_evaluation(live: bool | None = None) -> dict[str, Any]:
             failing_sql=scenario.failing_sql,
             sql_error=scenario.sql_error,
             llm=llm,
+            rag_pipeline=shared_rag,
         )
 
         cited_ids = {c.identifier for c in report.citations}

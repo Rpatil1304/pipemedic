@@ -80,7 +80,7 @@ pipemedic/
 ├── requirements.txt                 # Pinned pip requirements (incl. tokenizers<1.0.0 & streamlit)
 ├── .env.example                     # DB credentials, Gemini/OpenAI API keys, transport config
 ├── docker-compose.yml               # Local PostgreSQL container setup
-├── app.py                           # Streamlit web UI (Step 1: gradient shell & preview workflow)
+├── app.py                           # Streamlit web UI (diagnosis workbench, DB explorer, benchmarks)
 ├── .streamlit/
 │   └── config.toml                  # Custom light/dark theme tokens and sidebar styling
 │
@@ -188,12 +188,12 @@ Sets up a realistic e-commerce schema (`customers`, `orders`, `order_items`, `st
    - **Post-Self-Correction Pass Rate (%):** How often does the agent recover within 3 retries after an initial SQL error?
    - **End-to-End Latency (seconds):** Total wall-clock time per diagnosis, broken down by RAG, MCP profiling, LLM reasoning, and dry-run steps.
 
-### Component F: Streamlit Web UI (`app.py`, Step 1 Complete)
+### Component F: Streamlit Web UI (`app.py`)
 - Styled with [.streamlit/config.toml](.streamlit/config.toml) (dual light/dark theme) and a gradient executive header.
 - Provides three workspaces:
-  1. **Diagnose & repair:** Quick incident presets, alert/table/SQL/error inputs, agent trace, `PatchReport` cards, evidence citations, stage latency chart, and a **Human approval gate** dialog.
-  2. **Database explorer:** Schema viewer (currently backed by `data_dictionary.json`; Step 2 connects live MCP tools).
-  3. **Evaluation metrics:** Benchmark KPIs and scenario latency chart.
+  1. **Diagnose & repair:** Quick incident presets, alert/table/SQL/error inputs, live AI diagnosis & rollback dry-run, supporting evidence, latency breakdown, and **Human approval gate** production promotion.
+  2. **Database explorer:** Live PostgreSQL table inventory, column null/duplicate health bars, value sampling, and a read-only `SELECT` console.
+  3. **Evaluation metrics:** Simulated and live benchmark runner with KPI cards, scenario table, and latency chart.
 - Run locally with:
   ```powershell
   streamlit run app.py

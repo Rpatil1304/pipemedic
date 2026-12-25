@@ -1,8 +1,4 @@
-"""SchemaPilot Streamlit UI — Step 2: Live PostgreSQL & FastMCP integration.
-
-Note: Step 2 connects live PostgreSQL inspection via FastMCP tools while
-keeping diagnosis in preview mode (zero Gemini API quota consumed).
-"""
+"""SchemaPilot Streamlit UI — SQL & pipeline incident workbench."""
 
 import json
 from pathlib import Path
@@ -11,11 +7,17 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from src.config import PROJECT_ROOT, get_settings
+from src.agent.agent_graph import run_diagnosis
+from src.agent.schemas import PatchReport
+from src.config import PROJECT_ROOT
+from src.eval.evaluate import run_evaluation
+from src.mcp_server.guardrails import validate_select_sql
 from src.ui.mcp_bridge import (
+    build_production_sql,
     fetch_column_samples,
     fetch_live_tables,
     fetch_table_profile,
+    promote_verified_patch,
     run_readonly_sql,
 )
 
@@ -269,6 +271,53 @@ def cached_column_samples(table_ref: str, column_name: str) -> dict[str, Any]:
     return fetch_column_samples(table_ref, column_name, limit=10)
 
 
+def _preset_to_view_model(preset_preview: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a Step 1/2 preset preview dict to the unified view model."""
+    return {
+        **preset_preview,
+        "is_live": False,
+        "dry_run_passed": preset_preview.get("status") == "verified",
+        "error_history": [],
+        "raw_json": json.dumps(preset_preview, indent=2),
+    }
+
+
+def _report_to_view_model(report: PatchReport) -> dict[str, Any]:
+    """Convert a live Pydantic PatchReport into the UI view model."""
+    timings_map = {
+        "Runbook lookup": report.timings_sec.get("rag_retrieval_sec", 0.0),
+        "Database inspection": report.timings_sec.get("mcp_tools_sec", 0.0),
+        "Analysis & synthesis": report.timings_sec.get("llm_reasoning_sec", 0.0),
+        "Total duration": report.timings_sec.get("total_sec", 0.0),
+    }
+    citations_rows = [
+        {
+            "Source": c.source_type,
+            "Identifier": c.identifier,
+            "Detail": c.detail,
+        }
+        for c in report.citations
+    ]
+    return {
+        "is_live": True,
+        "status": report.status,
+        "dry_run_passed": report.dry_run_passed,
+        "error_type": report.error_type,
+        "target_table": report.target_table,
+        "snapshot_table": report.snapshot_table,
+        "affected_rows": report.dry_run_affected_rows,
+        "attempts_used": report.attempts_used,
+        "summary": report.incident_summary,
+        "root_cause": report.root_cause,
+        "patch_sql": report.verified_sql_patch,
+        "tools": report.tool_calls_made,
+        "citations": citations_rows,
+        "timings": timings_map,
+        "error_history": report.error_history,
+        "raw_json": report.model_dump_json(indent=2),
+    }
+
+
 def init_session_state() -> None:
     """Initialize all Streamlit session_state keys cleanly in one place."""
     default_preset = "Null spike (orders)"
@@ -287,9 +336,15 @@ def init_session_state() -> None:
     if "input_retries" not in st.session_state:
         st.session_state.input_retries = 3
     if "preview_result" not in st.session_state:
-        st.session_state.preview_result = PRESETS[default_preset]["preview"]
+        st.session_state.preview_result = _preset_to_view_model(
+            PRESETS[default_preset]["preview"]
+        )
     if "approval_checked" not in st.session_state:
         st.session_state.approval_checked = False
+    if "promotion_result" not in st.session_state:
+        st.session_state.promotion_result = None
+    if "repaired_select_result" not in st.session_state:
+        st.session_state.repaired_select_result = None
     if "explorer_sql" not in st.session_state:
         st.session_state.explorer_sql = (
             "SELECT status, COUNT(*) AS order_count, COUNT(total_amount) AS non_null_totals\n"
@@ -299,6 +354,23 @@ def init_session_state() -> None:
         )
     if "explorer_sql_result" not in st.session_state:
         st.session_state.explorer_sql_result = None
+    if "eval_summary" not in st.session_state:
+        st.session_state.eval_summary = {
+            "mode": "offline_scripted",
+            "scenarios_evaluated": 6,
+            "diagnosis_accuracy_pct": 100.0,
+            "first_attempt_dry_run_pass_rate_pct": 83.33,
+            "post_self_correction_pass_rate_pct": 100.0,
+            "guardrail_block_rate_pct": 100.0,
+            "scenario_results": [
+                {"scenario": "INC-101_null_spike", "diagnosis_correct": True, "attempts_used": 1, "affected_rows": 350, "timings_sec": {"total_sec": 1.72}},
+                {"scenario": "INC-102_duplicate_keys", "diagnosis_correct": True, "attempts_used": 1, "affected_rows": 120, "timings_sec": {"total_sec": 1.50}},
+                {"scenario": "INC-103_schema_drift", "diagnosis_correct": True, "attempts_used": 1, "affected_rows": 2200, "timings_sec": {"total_sec": 1.61}},
+                {"scenario": "general_broken_select_query", "diagnosis_correct": True, "attempts_used": 1, "affected_rows": 1330, "timings_sec": {"total_sec": 1.49}},
+                {"scenario": "general_join_aggregation_error", "diagnosis_correct": True, "attempts_used": 1, "affected_rows": 489, "timings_sec": {"total_sec": 1.78}},
+                {"scenario": "self_correction_retry_recovery", "diagnosis_correct": True, "attempts_used": 2, "affected_rows": 350, "timings_sec": {"total_sec": 1.76}},
+            ],
+        }
 
 
 def apply_preset() -> None:
@@ -311,61 +383,82 @@ def apply_preset() -> None:
         st.session_state.input_column = data["column"]
         st.session_state.input_sql = data["sql"]
         st.session_state.input_error = data["error"]
-        st.session_state.preview_result = data["preview"]
+        st.session_state.preview_result = _preset_to_view_model(data["preview"])
         st.session_state.approval_checked = False
+        st.session_state.promotion_result = None
+        st.session_state.repaired_select_result = None
 
 
-@st.dialog("Human approval gate (Step 1 preview)")
-def show_approval_dialog(target_table: str, patch_sql: str) -> None:
-    """Focused confirmation modal before any patch would touch production."""
-    st.warning(
-        "Production writeback will be enabled in Step 3. "
-        "Review the SQL below carefully before promoting from `*_copy` to production.",
-        title="Production safety gate",
-        icon=":material/shield:",
-    )
+@st.dialog("Confirm production promotion")
+def show_approval_dialog(
+    target_table: str,
+    snapshot_table: str,
+    patch_sql: str,
+    is_live: bool,
+) -> None:
+    """Focused confirmation modal before committing a verified SQL fix to production."""
+    prod_sql = build_production_sql(patch_sql, snapshot_table, target_table)
+
+    if not is_live:
+        st.info(
+            "This is a sample preview report. Run **Diagnose & dry-run fix** first before promoting a real patch.",
+            title="Sample report only",
+            icon=":material/preview:",
+        )
+    else:
+        st.warning(
+            f"This will execute and COMMIT the SQL below against live table `{target_table}`.",
+            title="Production commit confirmation",
+            icon=":material/shield:",
+        )
+
     st.markdown(f"**Target table:** `{target_table}`")
-    st.code(patch_sql, language="sql")
-    if st.button("Close preview", type="primary", width="stretch"):
-        st.rerun()
+    st.caption("Production SQL (rewritten from verified *_copy dry-run):")
+    st.code(prod_sql, language="sql")
+
+    c_commit, c_cancel = st.columns(2)
+    with c_commit:
+        if st.button(
+            "Execute & commit to production",
+            type="primary",
+            icon=":material/check_circle:",
+            disabled=not is_live,
+            width="stretch",
+        ):
+            res = promote_verified_patch(prod_sql)
+            st.session_state.promotion_result = res
+            if res.get("promoted"):
+                st.cache_data.clear()
+            st.rerun()
+    with c_cancel:
+        if st.button("Cancel", width="stretch"):
+            st.rerun()
 
 
-def render_sidebar(settings: Any, live_tables_info: dict[str, Any]) -> None:
-    """Render app-level status, integration roadmap, and model configuration."""
+def render_sidebar(live_tables_info: dict[str, Any]) -> None:
+    """Render clean workspace status and safety guarantees in the sidebar."""
     with st.sidebar:
         st.title("SchemaPilot", anchor=False)
-        st.caption("Self-healing SQL & data pipeline debugger")
+        st.caption("SQL & Data Pipeline Incident Workbench")
 
-        st.badge("UI Step 2: Live DB + MCP", icon=":material/database:", color="green")
         if "error" in live_tables_info:
-            st.caption("PostgreSQL offline or unreachable.")
+            st.badge("Database offline", icon=":material/cloud_off:", color="red")
+            st.caption("Could not reach PostgreSQL.")
         else:
             cnt = int(live_tables_info.get("table_count", 0))
-            st.caption(f"PostgreSQL connected · {cnt} tables discovered (0 Gemini calls).")
+            st.badge("Database connected", icon=":material/check_circle:", color="green")
+            st.caption(f"{cnt} tables available for inspection.")
 
-        if st.button("Refresh live DB cache", icon=":material/refresh:", width="stretch"):
+        if st.button("Refresh schema cache", icon=":material/refresh:", width="stretch"):
             st.cache_data.clear()
-            st.toast("Cleared cached MCP database profiles.", icon=":material/refresh:")
+            st.toast("Refreshed database metadata cache.", icon=":material/refresh:")
 
         st.space("small")
-        st.subheader("Active configuration")
-        st.markdown(f"- **Provider:** `{settings.llm_provider}`")
-        st.markdown(f"- **Model:** `{settings.llm_model}`")
-        st.markdown(f"- **MCP transport:** `{settings.mcp_transport}`")
-        st.markdown(f"- **Max retries:** `{settings.max_retries}`")
-
-        st.space("small")
-        st.subheader("Safety guardrails")
-        st.markdown(":material/check_circle: Isolated `*_copy` snapshots")
-        st.markdown(":material/check_circle: `BEGIN ... ROLLBACK` dry-runs")
-        st.markdown(":material/check_circle: Mandatory human approval gate")
-
-        st.space("small")
-        st.subheader("UI integration steps")
-        st.markdown(":material/check: **Step 1:** Gradient UI shell & preview")
-        st.markdown(":material/arrow_forward: **Step 2 (Active):** Live PostgreSQL & MCP explorer")
-        st.markdown("**Step 3:** Live Gemini diagnosis & approval action")
-        st.markdown("**Step 4:** Live evaluation runner")
+        st.subheader("Safety guarantees")
+        st.markdown(":material/shield: Isolated `*_copy` snapshots")
+        st.markdown(":material/replay: Transactional `ROLLBACK` dry-runs")
+        st.markdown(":material/verified_user: Mandatory human approval gate")
+        st.markdown(":material/lock: Destructive DDL/DML blocked")
 
 
 def render_hero_banner() -> None:
@@ -375,13 +468,12 @@ def render_hero_banner() -> None:
         with top_left:
             st.markdown("### :material/health_and_safety: SchemaPilot Incident & SQL Workbench")
             st.markdown(
-                "Diagnose pipeline anomalies, repair broken PostgreSQL queries, and dry-run patches "
-                "safely inside rollback transactions before human approval."
+                "Diagnose pipeline anomalies, repair broken SQL queries, and validate patches "
+                "inside rollback transactions before approving production changes."
             )
         with top_right:
             with st.container(horizontal=True, horizontal_alignment="right"):
-                st.badge("MCP Ready", icon=":material/hub:", color="green")
-                st.badge("RAG Indexed", icon=":material/menu_book:", color="violet")
+                st.badge("Rollback-Protected", icon=":material/verified_user:", color="green")
 
 
 def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
@@ -451,34 +543,84 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
 
         with st.container(horizontal=True, vertical_alignment="center"):
             with st.container(key="run_diagnosis_btn", width="content"):
-                submitted = st.button(
-                    "Run preview diagnosis",
-                    icon=":material/play_arrow:",
+                run_live = st.button(
+                    "Diagnose & dry-run fix",
+                    icon=":material/auto_awesome:",
                     type="primary",
+                    key="btn_run_live_diagnosis",
                 )
-            st.caption("Step 1 preview renders a simulated report without calling Gemini.")
+            run_preview = st.button(
+                "Preview sample report",
+                icon=":material/preview:",
+                key="btn_run_offline_preview",
+            )
+            st.caption("Validates the proposed SQL safely inside a rollback transaction before approval.")
 
-    if submitted:
+    if run_preview:
         chosen = st.session_state.selected_preset
-        base = dict(PRESETS[chosen]["preview"])
+        base = _preset_to_view_model(dict(PRESETS[chosen]["preview"]))
         if st.session_state.input_table.strip():
             base["target_table"] = st.session_state.input_table.strip().lower()
         st.session_state.preview_result = base
         st.session_state.approval_checked = False
-        st.toast("Preview diagnosis generated (0 Gemini tokens used).", icon=":material/check_circle:")
+        st.session_state.promotion_result = None
+        st.session_state.repaired_select_result = None
+        st.toast("Loaded sample report.", icon=":material/check_circle:")
+
+    if run_live:
+        alert_text = st.session_state.input_alert.strip()
+        if not alert_text:
+            st.error("Please enter an alert or problem description before running diagnosis.")
+        else:
+            with st.status(
+                "Investigating incident & validating SQL dry-run...",
+                expanded=True,
+            ) as status:
+                try:
+                    st.write("Checking historical runbooks, inspecting live schemas, and dry-running the fix inside a rollback transaction...")
+                    report = run_diagnosis(
+                        alert_message=alert_text,
+                        target_table=st.session_state.input_table.strip() or None,
+                        target_column=st.session_state.input_column.strip() or None,
+                        failing_sql=st.session_state.input_sql.strip() or None,
+                        sql_error=st.session_state.input_error.strip() or None,
+                        max_retries=int(st.session_state.input_retries),
+                    )
+                    st.session_state.preview_result = _report_to_view_model(report)
+                    st.session_state.approval_checked = False
+                    st.session_state.promotion_result = None
+                    st.session_state.repaired_select_result = None
+                    status.update(
+                        label=f"Diagnosis finished ({report.status}, {report.attempts_used} attempt(s))",
+                        state="complete" if report.dry_run_passed else "error",
+                        expanded=False,
+                    )
+                except Exception as exc:
+                    status.update(label="Diagnosis failed", state="error", expanded=True)
+                    st.error(
+                        f"Diagnosis error: {exc}",
+                        title="Diagnosis execution failed",
+                        icon=":material/error:",
+                    )
 
     res = st.session_state.preview_result
-    with st.status("Agent workflow trace (Step 1 preview)", state="complete", expanded=False):
-        st.markdown("1. **RAG Lookup:** Retrieved matching runbooks, `dbt_rules.md`, and schema specs.")
-        st.markdown(f"2. **MCP Inspection:** Invoked `{'`, `'.join(res['tools'])}`.")
-        st.markdown("3. **SQL Dry-Run:** Verified candidate SQL inside `BEGIN ... ROLLBACK` with zero committed rows.")
-        st.markdown("4. **PatchReport:** Emitted verified patch awaiting human approval.")
+    is_live = bool(res.get("is_live", False))
+    trace_label = (
+        "Investigation workflow trace"
+        if is_live
+        else "Sample investigation trace"
+    )
+    with st.status(trace_label, state="complete" if res.get("dry_run_passed", True) else "error", expanded=False):
+        st.markdown("1. **Runbook & Schema Check:** Retrieved matching historical incidents and table rules.")
+        st.markdown(f"2. **Live Inspection:** Ran `{'`, `'.join(res.get('tools', []))}`.")
+        st.markdown("3. **SQL Dry-Run:** Tested candidate SQL inside `BEGIN ... ROLLBACK` with zero committed rows.")
+        st.markdown("4. **Patch Report:** Generated verified report awaiting human approval.")
 
     with st.grid(4):
         st.metric(
             "Verification status",
             "Verified" if res["status"] == "verified" else "Escalated",
-            "Rollback clean",
+            "Live analysis" if is_live else "Sample report",
             border=True,
             height="stretch",
         )
@@ -507,8 +649,8 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
     left_col, right_col = st.columns([3, 2])
     with left_col:
         with st.card(
-            "Root cause & verified SQL patch",
-            caption=f"Snapshot target: {res['snapshot_table']}",
+            "Root cause & proposed SQL patch",
+            caption=f"Dry-run target: {res['snapshot_table'] or 'read-only SELECT'}",
             icon=":material/code:",
             elevated=True,
         ):
@@ -516,47 +658,118 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
             st.markdown(f"**Root cause:** {res['root_cause']}")
             st.code(res["patch_sql"], language="sql")
 
-            st.warning(
-                "Changes were tested only inside a rolled-back transaction. "
-                "Human review is required before running against production.",
-                title="Human approval gate (requires_human_approval = True)",
-                icon=":material/verified_user:",
-            )
-            approved = st.checkbox(
-                "I reviewed the SQL patch and dry-run row impact",
-                key="approval_checked",
-            )
-            st.button(
-                "Review & promote patch",
-                icon=":material/rocket_launch:",
-                disabled=not approved,
-                width="stretch",
-                on_click=show_approval_dialog,
-                args=(res["target_table"], res["patch_sql"]),
-            )
+            if res.get("error_history"):
+                err_exp = st.expander("Self-correction retry log", icon=":material/history:", on_change="rerun")
+                if err_exp.open:
+                    with err_exp:
+                        for entry in res["error_history"]:
+                            st.caption(entry)
+
+            is_select_patch = validate_select_sql(res["patch_sql"]).allowed
+
+            if is_select_patch:
+                if st.button(
+                    "Execute repaired SELECT query (read-only)",
+                    icon=":material/play_arrow:",
+                    width="stretch",
+                ):
+                    st.session_state.repaired_select_result = run_readonly_sql(
+                        res["patch_sql"], max_rows=20
+                    )
+                sel_res = st.session_state.repaired_select_result
+                if sel_res is not None:
+                    if sel_res.get("passed"):
+                        st.success(f"Returned {sel_res.get('row_count_returned', 0)} row(s).")
+                        if sel_res.get("rows"):
+                            st.dataframe(
+                                pd.DataFrame(sel_res["rows"]),
+                                hide_index=True,
+                                width="stretch",
+                                alt="Rows returned by the repaired read-only SELECT query",
+                            )
+                    else:
+                        st.error(sel_res.get("error", "Query execution failed."))
+            else:
+                st.warning(
+                    "Changes were tested only inside a rolled-back transaction. "
+                    "Human review is required before running against production.",
+                    title="Human approval gate (requires_human_approval = True)",
+                    icon=":material/verified_user:",
+                )
+                approved = st.checkbox(
+                    "I reviewed the SQL patch and dry-run row impact",
+                    key="approval_checked",
+                )
+                st.button(
+                    "Review & promote patch",
+                    icon=":material/rocket_launch:",
+                    disabled=not (approved and res.get("dry_run_passed", False)),
+                    width="stretch",
+                    on_click=show_approval_dialog,
+                    args=(
+                        res["target_table"],
+                        res.get("snapshot_table", ""),
+                        res["patch_sql"],
+                        is_live,
+                    ),
+                )
+
+                promo = st.session_state.promotion_result
+                if promo is not None:
+                    if promo.get("promoted"):
+                        st.success(
+                            f"Committed {promo.get('action')} to production "
+                            f"({promo.get('affected_rows', 0)} row(s) updated).",
+                            icon=":material/check_circle:",
+                        )
+                    else:
+                        st.error(
+                            promo.get("error", "Promotion failed."),
+                            title="Production promotion blocked/failed",
+                            icon=":material/error:",
+                        )
 
     with right_col:
         with st.card(
-            "Evidence citations (RAG + MCP)",
-            caption="Traceable proof behind this diagnosis",
+            "Supporting evidence",
+            caption="Historical runbooks and live database checks behind this fix",
             icon=":material/fact_check:",
             elevated=True,
         ):
-            citations_df = pd.DataFrame(res["citations"])
-            st.dataframe(
-                citations_df,
-                hide_index=True,
-                width="stretch",
-                alt="Evidence citations from RAG runbooks and MCP database tools supporting the SQL fix",
-            )
-            st.caption("MCP tools invoked during diagnosis:")
+            citations_df = pd.DataFrame(res.get("citations", []))
+            if not citations_df.empty:
+                st.dataframe(
+                    citations_df,
+                    hide_index=True,
+                    width="stretch",
+                    alt="Supporting evidence from runbooks and database checks for the proposed SQL fix",
+                )
+            else:
+                st.caption("No citations recorded.")
+            st.caption("Checks performed:")
             with st.container(horizontal=True):
-                for tool_name in res["tools"]:
+                for tool_name in res.get("tools", []):
                     st.badge(tool_name, icon=":material/terminal:", color="blue")
 
+            st.space("small")
+            st.download_button(
+                "Download report (JSON)",
+                data=res.get("raw_json", "{}"),
+                file_name="patch_report.json",
+                mime="application/json",
+                icon=":material/download:",
+                on_click="ignore",
+                width="stretch",
+            )
+
+    raw_exp = st.expander("Raw report (JSON)", icon=":material/data_object:", on_change="rerun")
+    if raw_exp.open:
+        with raw_exp:
+            st.code(res.get("raw_json", "{}"), language="json")
+
     with st.card(
-        "Stage latency breakdown",
-        caption="Time spent across RAG, MCP tools, LLM synthesis, and PostgreSQL dry-run",
+        "Execution latency breakdown",
+        caption="Time spent across lookup, database inspection, analysis, and dry-run validation",
         icon=":material/speed:",
     ):
         stages = list(res["timings"].keys())
@@ -577,16 +790,16 @@ def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
                 ],
             },
             height=220,
-            alt="Horizontal bar chart comparing latency in seconds across RAG lookup, MCP profiling, LLM synthesis, and dry-run rollback",
+            alt="Horizontal bar chart comparing execution latency in seconds across each diagnostic stage",
         )
 
 
 def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
-    """Render Workspace 2: Live PostgreSQL explorer powered by FastMCP read tools."""
+    """Render Workspace 2: Live PostgreSQL explorer."""
     if "error" in live_tables_info:
         st.error(
-            f"Could not connect to PostgreSQL via MCP: {live_tables_info['error']}",
-            title="Live database unavailable",
+            f"Could not connect to PostgreSQL: {live_tables_info['error']}",
+            title="Database unavailable",
             icon=":material/error:",
         )
         return
@@ -602,8 +815,8 @@ def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
     ]
 
     with st.card(
-        "Live PostgreSQL table inventory",
-        caption="Discovered dynamically via MCP `list_tables` (zero Gemini calls)",
+        "Table inventory",
+        caption="Tables discovered in the connected PostgreSQL database",
         icon=":material/database:",
     ):
         inv_df = pd.DataFrame(tables).rename(
@@ -674,8 +887,8 @@ def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
         )
 
     with st.card(
-        f"Live column health: {selected_table}",
-        caption="Computed via MCP `get_table_schema` + `profile_null_distribution`",
+        f"Column health: {selected_table}",
+        caption="Live null rates, distinct counts, duplicate counts, and anomaly flags",
         icon=":material/table_chart:",
         elevated=True,
     ):
@@ -715,8 +928,7 @@ def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
                 st.warning(samples["error"])
             else:
                 st.caption(
-                    f"Min: `{samples.get('min_value')}` · Max: `{samples.get('max_value')}` "
-                    f"(via MCP `sample_column_values`, top 10 distinct)"
+                    f"Min: `{samples.get('min_value')}` · Max: `{samples.get('max_value')}` (top 10 distinct values)"
                 )
                 if samples.get("top_samples"):
                     st.dataframe(
@@ -750,8 +962,8 @@ def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
                 )
 
     with st.card(
-        "Safe read-only SQL explorer",
-        caption="Runs strictly read-only SELECT queries via MCP `run_diagnostic_query` (5s timeout, max 20 rows)",
+        "Read-only SQL console",
+        caption="Executes read-only SELECT queries (5s timeout, max 20 rows)",
         icon=":material/terminal:",
     ):
         with st.form("readonly_sql_form", border=False):
@@ -794,30 +1006,84 @@ def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
 
 
 def render_evaluation_dashboard() -> None:
-    """Render Workspace 3: Offline benchmark metrics from Step 6."""
-    st.info(
-        "Displaying the verified Step 6 offline benchmark (`evaluate.py --offline`). "
-        "Step 4 of UI integration will let you trigger live Gemini benchmarks directly from this view.",
-        title="Offline evaluation benchmarks",
+    """Render Workspace 3: Live & simulated reliability benchmark runner."""
+    with st.card(
+        "Run reliability benchmark",
+        caption="Evaluate diagnosis accuracy, self-correction recovery, safety blocks, and latency across scenarios.",
         icon=":material/analytics:",
-    )
+    ):
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            eval_mode = st.segmented_control(
+                "Benchmark mode",
+                options=["Simulated (fast)", "Live AI benchmark"],
+                default="Simulated (fast)",
+                key="eval_mode_choice",
+            )
+            run_eval_clicked = st.button(
+                "Run benchmark",
+                type="primary",
+                icon=":material/play_arrow:",
+                key="btn_run_benchmark",
+            )
+
+        if run_eval_clicked:
+            is_live_eval = eval_mode == "Live AI benchmark"
+            with st.spinner("Running benchmark suite across all scenarios..."):
+                try:
+                    st.session_state.eval_summary = run_evaluation(live=is_live_eval)
+                    st.toast("Benchmark completed.", icon=":material/check_circle:")
+                except Exception as exc:
+                    st.error(
+                        f"Benchmark failed: {exc}",
+                        title="Evaluation error",
+                        icon=":material/error:",
+                    )
+
+    summary = st.session_state.eval_summary
+    n_scenarios = int(summary.get("scenarios_evaluated", 0))
 
     with st.grid(4):
-        st.metric("Diagnosis accuracy", "100.0%", "6 / 6 scenarios", border=True, height="stretch")
-        st.metric("First-attempt pass rate", "83.33%", "5 / 6 first-try", border=True, height="stretch")
-        st.metric("Post-retry pass rate", "100.0%", "6 / 6 recovered", border=True, height="stretch")
-        st.metric("Guardrail block rate", "100.0%", "7 / 7 unsafe blocked", border=True, height="stretch")
+        st.metric(
+            "Diagnosis accuracy",
+            f"{summary.get('diagnosis_accuracy_pct', 0.0):.1f}%",
+            f"{n_scenarios} scenarios",
+            border=True,
+            height="stretch",
+        )
+        st.metric(
+            "First-attempt pass rate",
+            f"{summary.get('first_attempt_dry_run_pass_rate_pct', 0.0):.1f}%",
+            "Passed on 1st SQL draft",
+            border=True,
+            height="stretch",
+        )
+        st.metric(
+            "Post-retry pass rate",
+            f"{summary.get('post_self_correction_pass_rate_pct', 0.0):.1f}%",
+            "Recovered within retry limit",
+            border=True,
+            height="stretch",
+        )
+        st.metric(
+            "Guardrail block rate",
+            f"{summary.get('guardrail_block_rate_pct', 0.0):.1f}%",
+            "Unsafe SQL blocked",
+            border=True,
+            height="stretch",
+        )
 
-    eval_df = pd.DataFrame(
-        [
-            {"Scenario": "INC-101_null_spike", "Attempts": 1, "Affected rows": 350, "Total latency (s)": 1.72},
-            {"Scenario": "INC-102_duplicate_keys", "Attempts": 1, "Affected rows": 120, "Total latency (s)": 1.50},
-            {"Scenario": "INC-103_schema_drift", "Attempts": 1, "Affected rows": 2200, "Total latency (s)": 1.61},
-            {"Scenario": "general_broken_select_query", "Attempts": 1, "Affected rows": 1330, "Total latency (s)": 1.49},
-            {"Scenario": "general_join_aggregation_error", "Attempts": 1, "Affected rows": 489, "Total latency (s)": 1.78},
-            {"Scenario": "self_correction_retry_recovery", "Attempts": 2, "Affected rows": 350, "Total latency (s)": 1.76},
-        ]
-    )
+    scenario_rows = []
+    for row in summary.get("scenario_results", []):
+        scenario_rows.append(
+            {
+                "Scenario": row["scenario"],
+                "Diagnosis OK": bool(row.get("diagnosis_correct", False)),
+                "Attempts": int(row.get("attempts_used", 1)),
+                "Affected rows": int(row.get("affected_rows", 0)),
+                "Total latency (s)": round(float(row.get("timings_sec", {}).get("total_sec", 0.0)), 2),
+            }
+        )
+    eval_df = pd.DataFrame(scenario_rows)
 
     left, right = st.columns([3, 2])
     with left:
@@ -826,7 +1092,21 @@ def render_evaluation_dashboard() -> None:
                 eval_df,
                 hide_index=True,
                 width="stretch",
-                alt="Benchmark results across 6 evaluation scenarios showing attempts, affected rows, and latency",
+                column_config={
+                    "Diagnosis OK": st.column_config.CheckboxColumn("Diagnosis OK"),
+                    "Affected rows": st.column_config.NumberColumn("Affected rows", format="localized"),
+                    "Total latency (s)": st.column_config.NumberColumn("Total latency (s)", format="%.2f s"),
+                },
+                alt="Benchmark results across evaluation scenarios showing correctness, attempts, affected rows, and latency",
+            )
+            st.download_button(
+                "Download benchmark report (JSON)",
+                data=json.dumps(summary, indent=2),
+                file_name="benchmark_report.json",
+                mime="application/json",
+                icon=":material/download:",
+                on_click="ignore",
+                width="stretch",
             )
     with right:
         with st.card("Latency per scenario", icon=":material/bar_chart:"):
@@ -846,19 +1126,18 @@ def render_evaluation_dashboard() -> None:
                     ],
                 },
                 height=260,
-                alt="Bar chart showing offline evaluation latency in seconds for each of the 6 scenarios",
+                alt="Bar chart showing evaluation latency in seconds for each scenario",
             )
 
 
 def main() -> None:
     init_session_state()
-    settings = get_settings()
     try:
         live_tables_info = cached_live_tables()
     except Exception as exc:
         live_tables_info = {"error": str(exc), "tables": []}
 
-    render_sidebar(settings, live_tables_info)
+    render_sidebar(live_tables_info)
     render_hero_banner()
 
     st.space("small")
