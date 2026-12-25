@@ -38,4 +38,4 @@ flowchart TD
 | **Agent & LLM** | `langchain`, `langgraph`, `langchain-mcp-adapters`, `langchain-google-genai`, `langchain-openai` |
 | **Validation & Parsing** | `pydantic` (v2), `sqlparse` |
 | **Web Interface** | `streamlit` (`>=1.57`) |
-| **Testing** | `pytest` |
+
