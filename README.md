@@ -60,24 +60,29 @@ flowchart TD
 | :--- | :--- | :--- |
 | **Language** | Python 3.11+ | Core backend, MCP server, RAG, and agent orchestration |
 | **Database** | PostgreSQL 15+ (via Docker or local install) | Stores e-commerce analytics tables & simulated pipeline failures |
-| **DB Driver** | `psycopg` (v3) / `psycopg2-binary` | Executes metadata queries, profiling SQL, `EXPLAIN`, and rollback transactions |
-| **MCP Server** | `mcp` (`FastMCP`) | Standalone tool server exposing 4 deterministic database tools (no LangChain dependency) |
-| **RAG & Vector Store** | `chromadb` or `faiss-cpu` + Embeddings (`sentence-transformers` or OpenAI) | Indexes Markdown/JSON runbooks with metadata filtering (`incident_id`, `table_name`, `error_type`) |
-| **Orchestration** | `langchain` + `langgraph` + `langchain-mcp-adapters` | Connects to `mcp_server.py` via `stdio` or `streamable-http` and runs the stateful retry loop |
+| **DB Driver** | `psycopg` (v3) | Executes metadata queries, profiling SQL, `EXPLAIN`, diagnostic reads, and rollback transactions |
+| **MCP Server** | `mcp` (`FastMCP`) | Standalone tool server exposing 8 deterministic database tools (zero LangChain imports) |
+| **RAG & Vector Store** | `chromadb` (`ONNXMiniLM_L6_V2`) | Indexes Markdown/JSON runbooks with metadata filtering (`incident_id`, `table_name`, `error_type`) + global fallback |
+| **Orchestration & LLM** | `langchain` + `langgraph` + `langchain-mcp-adapters` + `langchain-google-genai` / `langchain-openai` | Connects to `mcp_server.py` via `stdio` and runs the Gemini/OpenAI tool-calling self-correction loop |
 | **Data Validation** | `pydantic` (v2) | Enforces structured JSON Patch Report output and tool schemas |
-| **SQL Safety Parsing** | `sqlparse` / `sqlglot` (plus regex rules) | AST-level validation to block `DROP`, `TRUNCATE`, and unbounded `DELETE` |
-| **Testing & Eval** | `pytest` + custom evaluation harness | Unit tests, MCP integration tests, and accuracy/latency/pass-rate benchmarks |
+| **SQL Safety Parsing** | `sqlparse` (plus regex rules) | Statement validation to block `DROP`, `TRUNCATE`, unbounded `DELETE`/`UPDATE`, and original-table writes |
+| **Web UI** | `streamlit` (`>=1.57`) | Interactive incident debugger, schema explorer, and evaluation dashboard (`app.py`) |
+| **Testing & Eval** | `pytest` + custom evaluation harness | Unit tests (24), MCP + E2E tests (12), and accuracy/latency/pass-rate benchmarks |
 
 ---
 
-## 5. Planned Repository Structure
+## 5. Repository Structure
 
 ```text
 pipemedic/
 ├── README.md                        # Project overview, architecture, & step-by-step guide
-├── pyproject.toml                   # Dependencies & project configuration (or requirements.txt)
-├── .env.example                     # DB credentials, LLM API keys, transport config
+├── pyproject.toml                   # Dependencies & project configuration
+├── requirements.txt                 # Pinned pip requirements (incl. tokenizers<1.0.0 & streamlit)
+├── .env.example                     # DB credentials, Gemini/OpenAI API keys, transport config
 ├── docker-compose.yml               # Local PostgreSQL container setup
+├── app.py                           # Streamlit web UI (Step 1: gradient shell & preview workflow)
+├── .streamlit/
+│   └── config.toml                  # Custom light/dark theme tokens and sidebar styling
 │
 ├── knowledge_base/                  # Historical incident docs & schemas for RAG
 │   ├── runbooks/
@@ -89,33 +94,33 @@ pipemedic/
 │
 ├── src/
 │   ├── __init__.py
-│   ├── config.py                    # Settings loader (DB URL, model config, retry limits)
+│   ├── config.py                    # Settings loader (DB URL, Gemini/OpenAI config, retry limits)
 │   ├── db/
 │   │   ├── __init__.py
 │   │   ├── connection.py            # PostgreSQL connection helper
 │   │   └── seed_db.py               # Creates e-commerce tables & injects 3 failure scenarios
 │   ├── mcp_server/
 │   │   ├── __init__.py
-│   │   ├── guardrails.py            # SQL safety checker (blocks DROP, TRUNCATE, unbounded DELETE)
-│   │   └── mcp_server.py            # Standalone FastMCP server (NO LangChain imports)
+│   │   ├── guardrails.py            # SQL safety checker (blocks DROP, TRUNCATE, unbounded DELETE/UPDATE)
+│   │   └── mcp_server.py            # Standalone FastMCP server (8 tools, ZERO LangChain imports)
 │   ├── rag/
 │   │   ├── __init__.py
-│   │   └── rag_pipeline.py          # Chunks, embeds, indexes & metadata-filters runbooks
+│   │   └── rag_pipeline.py          # Chunks, embeds, indexes & hybrid-filters runbooks
 │   ├── agent/
 │   │   ├── __init__.py
-│   │   ├── schemas.py               # Pydantic models (PatchReport, EvidenceCitation, etc.)
-│   │   └── agent_graph.py           # LangGraph workflow + MCPAdapter + 3-retry self-correction
+│   │   ├── schemas.py               # Pydantic models (PatchReport, EvidenceCitation, AgentState)
+│   │   └── agent_graph.py           # LangGraph tool-calling workflow + MCP + bounded retry loop
 │   └── eval/
 │       ├── __init__.py
 │       └── evaluate.py              # Measures accuracy, 1st-pass vs retry dry-run rate, latency
 │
 ├── tests/
-│   ├── test_guardrails.py           # Tests SQL blocker rules
-│   ├── test_mcp_tools.py            # Tests all 4 MCP tools against seeded Postgres
-│   └── test_agent_e2e.py            # End-to-end scenario tests
+│   ├── test_guardrails.py           # Unit tests for SQL blocker rules & zero-LangChain check (24 tests)
+│   ├── test_mcp_tools.py            # Integration tests for all 8 MCP tools against Postgres (6 tests)
+│   └── test_agent_e2e.py            # End-to-end tool-calling & retry tests (6 tests)
 │
 └── scripts/
-    └── run_diagnosis.py             # CLI entry point to trigger SchemaPilot on a broken table
+    └── run_diagnosis.py             # CLI entry point (--alert, --table, --column, --sql, --error)
 ```
 
 ---
@@ -140,65 +145,35 @@ Sets up a realistic e-commerce schema (`customers`, `orders`, `order_items`, `st
 ---
 
 ### Component B: Standalone FastMCP Server (`src/mcp_server/mcp_server.py`)
-**Strict Rule:** **Do NOT import LangChain** anywhere in `mcp_server.py`. It communicates over standard MCP (`stdio` or `streamable-http`) and returns compact JSON dictionaries.
+**Strict Rule:** **Do NOT import LangChain** anywhere in `src/mcp_server/`. It communicates over standard MCP (`stdio` or `streamable-http`) and exposes **8 compact JSON tools**:
 
-1. **`get_table_schema(table_name: str)`**
-   - Queries `information_schema.columns`, `pg_constraint`, and `pg_indexes`.
-   - Returns: column names, data types, `is_nullable`, primary/foreign keys, and indexes.
-2. **`profile_null_distribution(table_name: str, column_name: str)`**
-   - Validates `table_name` and `column_name` against existing schema identifiers (prevents SQL injection).
-   - Executes aggregate SQL (`COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`).
-   - Returns compact JSON: `row_count`, `null_count`, `null_pct`, `distinct_count`, `duplicate_count`, and `anomaly_flags` (e.g., `["HIGH_NULL_RATE", "DUPLICATE_KEYS_DETECTED"]`).
-3. **`run_explain_query(sql: str)`**
-   - Verifies the query is strictly a single read-only `SELECT` statement.
-   - Runs `EXPLAIN (FORMAT JSON) <sql>` (does **not** use `ANALYZE` on mutating queries; only `EXPLAIN` plan inspection).
-   - Returns compact summary: `total_cost`, `plan_rows`, `node_types` (flags `Seq Scan` warnings on large tables).
-4. **`dry_run_fix_sql(sql: str)`**
-   - First runs the **SQL Safety Guardrail** check (rejects `DROP`, `TRUNCATE`, unbounded `DELETE` without a `WHERE` clause, `ALTER SYSTEM`, multiple stacked destructive statements).
-   - Opens a transaction: `BEGIN;` -> executes `sql` -> captures `cursor.rowcount` and any `psycopg` exception/traceback -> executes `ROLLBACK;`.
-   - Guarantees **zero persistent mutations** to PostgreSQL while proving whether the fix actually compiles and executes cleanly.
+1. **`list_tables(schema_name: str | None = None)`** — Discovers user tables, approximate row counts, and column counts across `public` or all non-system schemas.
+2. **`create_table_snapshot(table_name: str)`** — Creates/refreshes `<table_name>_copy` using `LIKE ... INCLUDING CONSTRAINTS INCLUDING INDEXES INCLUDING DEFAULTS` so dry-runs enforce real `NOT NULL`/`UNIQUE`/`CHECK` constraints without touching production.
+3. **`get_table_schema(table_name: str)`** — Queries `information_schema.columns`, `pg_constraint`, and `pg_indexes` (supports `schema.table`).
+4. **`profile_null_distribution(table_name: str, column_name: str)`** — Returns `row_count`, `null_count`, `null_pct`, `distinct_count`, `duplicate_count`, and `anomaly_flags` (`HIGH_NULL_RATE`, `DUPLICATE_KEYS_DETECTED`).
+5. **`sample_column_values(table_name: str, column_name: str, limit: int = 10)`** — Returns top distinct non-null values (truncated to 80 chars, max 20 items) plus `min_value`/`max_value`.
+6. **`run_diagnostic_query(sql: str, max_rows: int = 20)`** — Executes a read-only `SELECT` query (`SET TRANSACTION READ ONLY`, `5s` timeout, `<=25` rows) to inspect `JOIN` mismatches, orphan keys, or malformed values.
+7. **`run_explain_query(sql: str)`** — Runs `EXPLAIN (FORMAT JSON) <sql>` on read-only `SELECT` queries and flags `Seq Scan` bottlenecks.
+8. **`dry_run_fix_sql(sql: str)`** — Enforces SQL guardrails (including `*_copy` target protection for mutations; supports `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `ALTER`, and `CREATE INDEX` on `*_copy`), executes inside `BEGIN ... ROLLBACK` with `10s` timeout, and returns `affected_rows` or PostgreSQL `sqlstate`/`detail`/`hint` diagnostics.
 
 ---
 
-### Component C: RAG Runbook Knowledge Base (`src/rag/rag_pipeline.py`)
-- **Documents:** Markdown post-mortems (`INC-101`, `INC-102`, `INC-103`), `data_dictionary.json`, and `dbt_rules.md`.
-- **Metadata attached to every chunk:**
-  - `incident_id` (e.g., `"INC-102"`)
-  - `table_name` (e.g., `"orders"`)
-  - `error_type` (e.g., `"duplicate_keys"`, `"null_spike"`, `"schema_drift"`)
-- **Retrieval:** Uses vector similarity search combined with **metadata filtering** (e.g., filter by `table_name="orders"` when investigating the `orders` table) so irrelevant incidents don't confuse the agent.
+### Component C: Hybrid RAG Runbook Knowledge Base (`src/rag/rag_pipeline.py`)
+- **Documents:** Markdown post-mortems (`INC-101`, `INC-102`, `INC-103`), `data_dictionary.json`, and `dbt_rules.md` (**23 chunks** total).
+- **Metadata attached to every chunk:** `incident_id`, `table_name`, `error_type`, `source`.
+- **Hybrid Retrieval:** Combines metadata-filtered vector search (`table_name` or `"all"`) with `include_global_fallback=True` so even unseen tables (e.g., `customers`) still surface relevant remediation patterns.
 
 ---
 
-### Component D: LangGraph Agent & Self-Correction Loop (`src/agent/agent_graph.py`)
-- Connects to `mcp_server.py` dynamically using `langchain-mcp-adapters` (`MultiServerMCPClient` / `MCPAdapter` over `stdio` or `streamable-http`).
-- **Agent State (`TypedDict` / Pydantic):**
-  - `alert_message`: Input symptom (e.g., *"orders table has unexpected null values in total_amount"*)
-  - `target_table`, `target_column`
-  - `retrieved_runbooks`: Relevant RAG snippets + citations
-  - `db_profile`: Compact JSON from MCP schema & profiling tools
-  - `root_cause_diagnosis`: Explanation linking live data + historical runbook
-  - `proposed_sql`: Candidate fix SQL
-  - `dry_run_result`: Success status, `affected_rows`, or PostgreSQL error message
-  - `retry_count`: Tracks retries (`0` to `3`)
-  - `final_report`: Structured Pydantic `PatchReport`
+### Component D: Generalized Tool-Calling LangGraph Agent (`src/agent/agent_graph.py`)
+- Connects to `mcp_server.py` dynamically using `langchain-mcp-adapters` (`MultiServerMCPClient` + `load_mcp_tools` over `stdio`) and supports **Gemini (`ChatGoogleGenerativeAI`)** and **OpenAI (`ChatOpenAI`)**.
+- Accepts either an anomaly alert (`--alert`, optional `--table`/`--column`) **or** an arbitrary broken SQL query (`--sql`, `--error`).
 - **Graph Nodes & Edges:**
-  1. `retrieve_runbooks` (RAG lookup)
-  2. `profile_live_table` (calls MCP `get_table_schema` + `profile_null_distribution`, optionally `run_explain_query`)
-  3. `diagnose_and_generate_fix` (LLM reasons over RAG + MCP stats and writes SQL)
-  4. `dry_run_validate` (calls MCP `dry_run_fix_sql`)
-  5. **Conditional Edge:**
-     - If `dry_run_result.passed == True` -> go to `emit_patch_report`.
-     - If `dry_run_result.passed == False` and `retry_count < 3` -> increment `retry_count`, feed PostgreSQL traceback back to `diagnose_and_generate_fix`.
-     - If `retry_count >= 3` -> emit failure report requiring manual intervention.
-- **Structured Output (`PatchReport` Pydantic Model):**
-  - `incident_summary`
-  - `root_cause`
-  - `citations` (list of `incident_id`s and MCP profiling metrics)
-  - `verified_sql_patch`
-  - `dry_run_affected_rows`
-  - `attempts_used` (1 = first-attempt pass, >1 = self-corrected)
-  - `requires_human_approval: bool = True`
+  1. `retrieve_runbooks` (Hybrid RAG lookup)
+  2. `agent_reason` (`llm.bind_tools(mcp_tools)` decides which MCP tools to invoke)
+  3. `execute_mcp_tools` (Executes tool calls over the open MCP session, tracks `dry_run_fix_sql` attempts and `error_history`)
+  4. **Conditional Retry Loop:** Continues reasoning/retrying up to `max_retries` (default `3`) when `dry_run_fix_sql` fails, feeding PostgreSQL `sqlstate`/`hint` errors back to the LLM.
+  5. `emit_patch_report` (Synthesizes structured Pydantic `PatchReport` grounded in observed tool outputs with `requires_human_approval=True`).
 
 ---
 
@@ -213,6 +188,17 @@ Sets up a realistic e-commerce schema (`customers`, `orders`, `order_items`, `st
    - **Post-Self-Correction Pass Rate (%):** How often does the agent recover within 3 retries after an initial SQL error?
    - **End-to-End Latency (seconds):** Total wall-clock time per diagnosis, broken down by RAG, MCP profiling, LLM reasoning, and dry-run steps.
 
+### Component F: Streamlit Web UI (`app.py`, Step 1 Complete)
+- Styled with [.streamlit/config.toml](.streamlit/config.toml) (dual light/dark theme) and a gradient executive header.
+- Provides three workspaces:
+  1. **Diagnose & repair:** Quick incident presets, alert/table/SQL/error inputs, agent trace, `PatchReport` cards, evidence citations, stage latency chart, and a **Human approval gate** dialog.
+  2. **Database explorer:** Schema viewer (currently backed by `data_dictionary.json`; Step 2 connects live MCP tools).
+  3. **Evaluation metrics:** Benchmark KPIs and scenario latency chart.
+- Run locally with:
+  ```powershell
+  streamlit run app.py
+  ```
+
 ---
 
 ## 7. How This Project Is Built (Step-by-Step Build & Verification Plan)
@@ -222,8 +208,9 @@ The system is constructed bottom-up so each layer can be verified independently 
 1. **Database & Failure Sandbox:** Stand up local PostgreSQL via Docker and seed realistic e-commerce tables alongside reproducible data anomalies.
 2. **Standalone MCP Tool Server (`FastMCP`):** Build `mcp_server.py` and `guardrails.py` with pure `psycopg` and SQL parsing (**zero LangChain imports**), then test every tool directly over `stdio`.
 3. **Metadata-Filtered RAG Store:** Author incident post-mortems, `data_dictionary.json`, and `dbt_rules.md`, then embed and index them in `chromadb`/`faiss-cpu` with structured metadata filters.
-4. **LangChain + LangGraph Custom Agent:** Use `langchain` and `langchain-mcp-adapters` (`MultiServerMCPClient`) to bind the MCP tools and structured `Pydantic` (`PatchReport`) output into a custom `LangGraph` state machine with a bounded 3-retry self-correction loop.
-5. **CLI & Evaluation Harness:** Expose a CLI entrypoint (`scripts/run_diagnosis.py`) and an evaluation runner (`src/eval/evaluate.py`) to benchmark accuracy, retry recovery, and latency.
+4. **LangChain + LangGraph Custom Agent:** Use `langchain`, `langchain-google-genai`/`langchain-openai`, and `langchain-mcp-adapters` (`MultiServerMCPClient`) to bind the 8 MCP tools and structured `Pydantic` (`PatchReport`) output into a tool-calling `LangGraph` state machine with a bounded 3-retry self-correction loop.
+5. **CLI & Evaluation Harness:** Expose a generalized CLI entrypoint (`scripts/run_diagnosis.py`) and an evaluation runner (`src/eval/evaluate.py`) to benchmark accuracy, retry recovery, and latency.
+6. **Streamlit Web UI (`app.py`):** Provide a gradient-styled workbench with an incident & SQL diagnosis workspace, human approval gate, schema explorer, and evaluation dashboard.
 
 Implementation and verification follow these ordered phases:
 
@@ -239,10 +226,10 @@ Implementation and verification follow these ordered phases:
 ### Step 3: Build & Test `mcp_server.py` Standalone (Before LangGraph)
 1. Implement `src/mcp_server/guardrails.py` (SQL blocklist, unbounded `DELETE`/`UPDATE` rejection, identifier whitelisting) and `src/mcp_server/mcp_server.py` using `FastMCP`.
 2. Verify **zero LangChain imports** exist anywhere in `src/mcp_server/`.
-3. Test guardrails and all 4 MCP tools locally before wiring up the AI agent:
+3. Test guardrails and all 8 MCP tools locally before wiring up the AI agent:
    - **Unit Tests (`pytest tests/test_guardrails.py`):** Confirm dangerous statements (`DROP`, `TRUNCATE`, unbounded `DELETE`) are blocked and safe queries pass.
-   - **MCP Inspector:** Run `mcp dev src/mcp_server/mcp_server.py` (or `npx @modelcontextprotocol/inspector python src/mcp_server/mcp_server.py`) to interactively invoke all 4 tools in a browser UI.
-   - **Python MCP Client / Integration Tests (`pytest tests/test_mcp_tools.py`):** Use `mcp.ClientSession` over `stdio` to call `get_table_schema("orders")`, `profile_null_distribution("orders", "total_amount")`, `run_explain_query(...)`, and `dry_run_fix_sql(...)`, confirming that `dry_run_fix_sql` leaves PostgreSQL unchanged after `ROLLBACK`.
+   - **MCP Inspector:** Run `mcp dev src/mcp_server/mcp_server.py` (or `npx @modelcontextprotocol/inspector python src/mcp_server/mcp_server.py`) to interactively invoke all 8 tools in a browser UI.
+   - **Python MCP Client / Integration Tests (`pytest tests/test_mcp_tools.py`):** Use `mcp.ClientSession` over `stdio` to call `list_tables()`, `create_table_snapshot()`, `get_table_schema("orders")`, `profile_null_distribution("orders", "total_amount")`, `sample_column_values()`, `run_diagnostic_query()`, `run_explain_query(...)`, and `dry_run_fix_sql(...)`, confirming that `dry_run_fix_sql` leaves PostgreSQL unchanged after `ROLLBACK`.
 
 ### Step 4: Build the RAG Knowledge Base (`rag_pipeline.py`)
 1. Author the 3 historical incident Markdown files (`INC-101_null_customer_id.md`, `INC-102_duplicate_orders.md`, `INC-103_schema_drift_currency.md`), `data_dictionary.json`, and `dbt_rules.md` under `knowledge_base/`.
@@ -251,9 +238,9 @@ Implementation and verification follow these ordered phases:
 
 ### Step 5: Wire Up Custom LangGraph Agent, LangChain MCP Integration & CLI
 1. Define `PatchReport`, `EvidenceCitation`, and `AgentState` models in `src/agent/schemas.py`.
-2. Implement `src/agent/agent_graph.py`: connect to `mcp_server.py` via `langchain-mcp-adapters` (`stdio`), wire `langchain` LLM calls with structured `Pydantic` output, and build the 5-node `LangGraph` workflow with the conditional retry edge (`max_retries = 3`).
-3. Implement `scripts/run_diagnosis.py` as the CLI entrypoint to trigger diagnosis on a target table/alert.
-4. Run `pytest tests/test_agent_e2e.py` across all 3 failure scenarios and verify self-correction (e.g., intentionally feeding a column mismatch that triggers a retry and recovers within 3 attempts).
+2. Implement `src/agent/agent_graph.py`: connect to `mcp_server.py` via `langchain-mcp-adapters` (`stdio`), bind the 8 MCP tools to Gemini/OpenAI (`bind_tools`) with structured `Pydantic` (`PatchReport`) output, and enforce the conditional retry edge (`max_retries = 3`).
+3. Implement `scripts/run_diagnosis.py` as the CLI entrypoint supporting `--alert`, `--table`, `--column`, `--sql`, and `--error`.
+4. Run `pytest tests/test_agent_e2e.py` across the 3 failure scenarios, broken `SELECT`/`JOIN` query repair, self-correction recovery, and retry exhaustion.
 
 ### Step 6: Run Evaluation & Document Results
 1. Run `python -m src.eval.evaluate` across all test scenarios (including edge cases and blocked dangerous SQL).
