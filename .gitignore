@@ -16,6 +16,7 @@ __pycache__/
 .env.*
 !.env.example
 .streamlit/secrets.toml
+proj.md
 
 # Local vector store / RAG index artifacts
 .chroma_db/
