@@ -1,7 +1,7 @@
-"""SchemaPilot Streamlit UI — Step 1: Professional gradient shell & workflow preview.
+"""SchemaPilot Streamlit UI — Step 2: Live PostgreSQL & FastMCP integration.
 
-Note: Step 1 runs entirely with local metadata and preview outputs so zero
-Gemini API quota is consumed while designing and verifying the interface.
+Note: Step 2 connects live PostgreSQL inspection via FastMCP tools while
+keeping diagnosis in preview mode (zero Gemini API quota consumed).
 """
 
 import json
@@ -12,6 +12,12 @@ import pandas as pd
 import streamlit as st
 
 from src.config import PROJECT_ROOT, get_settings
+from src.ui.mcp_bridge import (
+    fetch_column_samples,
+    fetch_live_tables,
+    fetch_table_profile,
+    run_readonly_sql,
+)
 
 
 st.set_page_config(
@@ -238,11 +244,29 @@ PRESETS: dict[str, dict[str, Any]] = {
 
 @st.cache_data(ttl=300)
 def load_data_dictionary() -> dict[str, Any]:
-    """Load local data_dictionary.json for Step 1 schema preview."""
+    """Load local data_dictionary.json for fallback metadata."""
     dict_path = Path(PROJECT_ROOT) / "knowledge_base" / "data_dictionary.json"
     if not dict_path.exists():
         return {"tables": {}}
     return json.loads(dict_path.read_text(encoding="utf-8"))
+
+
+@st.cache_data(ttl=60, show_spinner="Loading live PostgreSQL tables via MCP...")
+def cached_live_tables() -> dict[str, Any]:
+    """Fetch live user tables from PostgreSQL through the FastMCP server."""
+    return fetch_live_tables()
+
+
+@st.cache_data(ttl=60, show_spinner="Profiling live table columns via MCP...")
+def cached_table_profile(table_ref: str) -> dict[str, Any]:
+    """Fetch live schema, constraints, indexes, and column null/duplicate stats."""
+    return fetch_table_profile(table_ref)
+
+
+@st.cache_data(ttl=60, show_spinner="Sampling column values via MCP...")
+def cached_column_samples(table_ref: str, column_name: str) -> dict[str, Any]:
+    """Fetch distinct non-null sample values for a live column."""
+    return fetch_column_samples(table_ref, column_name, limit=10)
 
 
 def init_session_state() -> None:
@@ -266,6 +290,15 @@ def init_session_state() -> None:
         st.session_state.preview_result = PRESETS[default_preset]["preview"]
     if "approval_checked" not in st.session_state:
         st.session_state.approval_checked = False
+    if "explorer_sql" not in st.session_state:
+        st.session_state.explorer_sql = (
+            "SELECT status, COUNT(*) AS order_count, COUNT(total_amount) AS non_null_totals\n"
+            "FROM orders\n"
+            "GROUP BY status\n"
+            "ORDER BY order_count DESC;"
+        )
+    if "explorer_sql_result" not in st.session_state:
+        st.session_state.explorer_sql_result = None
 
 
 def apply_preset() -> None:
@@ -297,14 +330,22 @@ def show_approval_dialog(target_table: str, patch_sql: str) -> None:
         st.rerun()
 
 
-def render_sidebar(settings: Any) -> None:
+def render_sidebar(settings: Any, live_tables_info: dict[str, Any]) -> None:
     """Render app-level status, integration roadmap, and model configuration."""
     with st.sidebar:
         st.title("SchemaPilot", anchor=False)
         st.caption("Self-healing SQL & data pipeline debugger")
 
-        st.badge("UI Step 1: Preview mode", icon=":material/preview:", color="blue")
-        st.caption("Zero Gemini quota or live DB writes occur in Step 1.")
+        st.badge("UI Step 2: Live DB + MCP", icon=":material/database:", color="green")
+        if "error" in live_tables_info:
+            st.caption("PostgreSQL offline or unreachable.")
+        else:
+            cnt = int(live_tables_info.get("table_count", 0))
+            st.caption(f"PostgreSQL connected · {cnt} tables discovered (0 Gemini calls).")
+
+        if st.button("Refresh live DB cache", icon=":material/refresh:", width="stretch"):
+            st.cache_data.clear()
+            st.toast("Cleared cached MCP database profiles.", icon=":material/refresh:")
 
         st.space("small")
         st.subheader("Active configuration")
@@ -321,8 +362,8 @@ def render_sidebar(settings: Any) -> None:
 
         st.space("small")
         st.subheader("UI integration steps")
-        st.markdown("**Step 1 (Active):** Gradient UI shell & workflow preview")
-        st.markdown("**Step 2:** Live PostgreSQL & MCP schema explorer")
+        st.markdown(":material/check: **Step 1:** Gradient UI shell & preview")
+        st.markdown(":material/arrow_forward: **Step 2 (Active):** Live PostgreSQL & MCP explorer")
         st.markdown("**Step 3:** Live Gemini diagnosis & approval action")
         st.markdown("**Step 4:** Live evaluation runner")
 
@@ -343,7 +384,7 @@ def render_hero_banner() -> None:
                 st.badge("RAG Indexed", icon=":material/menu_book:", color="violet")
 
 
-def render_diagnose_workspace() -> None:
+def render_diagnose_workspace(live_tables_info: dict[str, Any]) -> None:
     """Render Workspace 1: Employee incident submission, agent trace, and approval gate."""
     st.subheader("Quick incident presets", anchor=False)
     st.segmented_control(
@@ -352,6 +393,12 @@ def render_diagnose_workspace() -> None:
         key="selected_preset",
         on_change=apply_preset,
     )
+
+    live_names = [
+        f"{t['schema_name']}.{t['table_name']}" if t.get("schema_name", "public") != "public" else t["table_name"]
+        for t in live_tables_info.get("tables", [])
+        if not str(t.get("table_name", "")).endswith("_copy")
+    ]
 
     with st.card(
         "Submit anomaly alert or failing SQL",
@@ -370,6 +417,7 @@ def render_diagnose_workspace() -> None:
                 "Target table (optional)",
                 key="input_table",
                 placeholder="orders, stg_payments, or leave blank",
+                help=(f"Discovered tables: {', '.join(live_names)}" if live_names else None),
             )
         with col_col:
             st.text_input(
@@ -533,54 +581,216 @@ def render_diagnose_workspace() -> None:
         )
 
 
-def render_database_explorer() -> None:
-    """Render Workspace 2: Expected schema explorer (Step 2 will connect live MCP)."""
-    st.info(
-        "Currently showing expected schemas from `knowledge_base/data_dictionary.json`. "
-        "In Step 2 of UI integration, this tab will connect live to PostgreSQL via MCP (`list_tables`, `get_table_schema`, `profile_null_distribution`, `sample_column_values`).",
-        title="Step 1 schema preview",
-        icon=":material/database:",
-    )
-
-    data_dict = load_data_dictionary()
-    tables = data_dict.get("tables", {})
-    if not tables:
-        st.warning("No tables found in `knowledge_base/data_dictionary.json`.")
+def render_database_explorer(live_tables_info: dict[str, Any]) -> None:
+    """Render Workspace 2: Live PostgreSQL explorer powered by FastMCP read tools."""
+    if "error" in live_tables_info:
+        st.error(
+            f"Could not connect to PostgreSQL via MCP: {live_tables_info['error']}",
+            title="Live database unavailable",
+            icon=":material/error:",
+        )
         return
 
-    selected_table = st.selectbox(
-        "Select a table to inspect its expected schema",
-        options=list(tables.keys()),
-    )
-    spec = tables[selected_table]
+    tables = live_tables_info.get("tables", [])
+    if not tables:
+        st.warning("No user tables were found in the connected PostgreSQL database.")
+        return
+
+    table_labels = [
+        f"{t['schema_name']}.{t['table_name']}" if t.get("schema_name", "public") != "public" else t["table_name"]
+        for t in tables
+    ]
 
     with st.card(
-        f"Table: {selected_table}",
-        caption=spec.get("description", ""),
-        icon=":material/table_chart:",
+        "Live PostgreSQL table inventory",
+        caption="Discovered dynamically via MCP `list_tables` (zero Gemini calls)",
+        icon=":material/database:",
     ):
-        st.markdown(f"**Primary key:** `{spec.get('primary_key', 'N/A')}`")
-        rows = []
-        for col_name, col_meta in spec.get("columns", {}).items():
-            rows.append(
-                {
-                    "Column": col_name,
-                    "Expected type": col_meta.get("type", ""),
-                    "Nullable": col_meta.get("nullable", True),
-                    "Notes / constraints": (
-                        col_meta.get("note")
-                        or col_meta.get("rule")
-                        or col_meta.get("foreign_key")
-                        or ("unique" if col_meta.get("unique") else "")
-                    ),
-                }
-            )
+        inv_df = pd.DataFrame(tables).rename(
+            columns={
+                "schema_name": "Schema",
+                "table_name": "Table",
+                "approx_rows": "Approx rows",
+                "column_count": "Columns",
+            }
+        )
         st.dataframe(
-            pd.DataFrame(rows),
+            inv_df,
             hide_index=True,
             width="stretch",
-            alt=f"Expected columns, types, nullability, and notes for table {selected_table}",
+            column_config={
+                "Approx rows": st.column_config.NumberColumn("Approx rows", format="localized"),
+                "Columns": st.column_config.NumberColumn("Columns", format="%d"),
+            },
+            alt="Live PostgreSQL tables with schema names, approximate row counts, and column counts",
         )
+
+    selected_table = st.selectbox(
+        "Select a live table to profile",
+        options=table_labels,
+        key="explorer_selected_table",
+    )
+
+    try:
+        profile_bundle = cached_table_profile(selected_table)
+    except Exception as exc:
+        st.error(
+            f"Failed to profile '{selected_table}': {exc}",
+            title="MCP profiling error",
+            icon=":material/error:",
+        )
+        return
+
+    if "error" in profile_bundle:
+        st.error(profile_bundle["error"], title="Table profile error")
+        return
+
+    schema = profile_bundle["schema"]
+    col_profiles = profile_bundle["column_profiles"]
+    row_count = col_profiles[0]["row_count"] if col_profiles else 0
+    flagged_cols = sum(1 for cp in col_profiles if cp.get("anomaly_flags"))
+
+    with st.grid(4):
+        st.metric("Exact row count", f"{row_count:,}", f"Table: {selected_table}", border=True, height="stretch")
+        st.metric("Columns", f"{len(schema.get('columns', []))}", f"{flagged_cols} with anomaly flags", border=True, height="stretch")
+        st.metric("Constraints", f"{len(schema.get('constraints', []))}", "PK / FK / UNIQUE / CHECK", border=True, height="stretch")
+        st.metric("Indexes", f"{len(schema.get('indexes', []))}", "PostgreSQL pg_indexes", border=True, height="stretch")
+
+    profile_by_col = {cp["column_name"]: cp for cp in col_profiles}
+    health_rows = []
+    for col in schema.get("columns", []):
+        cname = col["column_name"]
+        cp = profile_by_col.get(cname, {})
+        health_rows.append(
+            {
+                "Column": cname,
+                "Type": col.get("data_type", ""),
+                "Nullable": col.get("is_nullable", ""),
+                "Null %": float(cp.get("null_pct", 0.0)),
+                "Distinct": int(cp.get("distinct_count", 0)),
+                "Duplicates": int(cp.get("duplicate_count", 0)),
+                "Anomaly flags": list(cp.get("anomaly_flags", [])),
+            }
+        )
+
+    with st.card(
+        f"Live column health: {selected_table}",
+        caption="Computed via MCP `get_table_schema` + `profile_null_distribution`",
+        icon=":material/table_chart:",
+        elevated=True,
+    ):
+        st.dataframe(
+            pd.DataFrame(health_rows),
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Null %": st.column_config.ProgressColumn(
+                    "Null %",
+                    min_value=0.0,
+                    max_value=100.0,
+                    format="%.1f%%",
+                    color="auto-inverse",
+                ),
+                "Distinct": st.column_config.NumberColumn("Distinct", format="localized"),
+                "Duplicates": st.column_config.NumberColumn("Duplicates", format="localized"),
+                "Anomaly flags": st.column_config.MultiselectColumn(
+                    "Anomaly flags",
+                    options=["HIGH_NULL_RATE", "NULLS_PRESENT", "DUPLICATE_KEYS_DETECTED"],
+                    color=["#EF4444", "#F59E0B", "#8B5CF6"],
+                ),
+            },
+            alt=f"Live column schema, null percentages, distinct counts, duplicate counts, and anomaly flags for {selected_table}",
+        )
+
+        col_names = [c["column_name"] for c in schema.get("columns", [])]
+        if col_names:
+            st.space("small")
+            sample_col = st.selectbox(
+                "Sample non-null values for column",
+                options=col_names,
+                key="explorer_sample_col",
+            )
+            samples = cached_column_samples(selected_table, sample_col)
+            if "error" in samples:
+                st.warning(samples["error"])
+            else:
+                st.caption(
+                    f"Min: `{samples.get('min_value')}` · Max: `{samples.get('max_value')}` "
+                    f"(via MCP `sample_column_values`, top 10 distinct)"
+                )
+                if samples.get("top_samples"):
+                    st.dataframe(
+                        pd.DataFrame(samples["top_samples"]),
+                        hide_index=True,
+                        width="stretch",
+                        alt=f"Top distinct sample values and frequencies for {selected_table}.{sample_col}",
+                    )
+                else:
+                    st.caption("No non-null values found in this column.")
+
+    exp_meta = st.expander("Constraints & indexes metadata", icon=":material/key:", on_change="rerun")
+    if exp_meta.open:
+        with exp_meta:
+            c1, c2 = st.columns(2)
+            with c1:
+                st.markdown("**Constraints**")
+                st.dataframe(
+                    pd.DataFrame(schema.get("constraints", [])),
+                    hide_index=True,
+                    width="stretch",
+                    alt=f"PostgreSQL constraints on {selected_table}",
+                )
+            with c2:
+                st.markdown("**Indexes**")
+                st.dataframe(
+                    pd.DataFrame(schema.get("indexes", [])),
+                    hide_index=True,
+                    width="stretch",
+                    alt=f"PostgreSQL indexes on {selected_table}",
+                )
+
+    with st.card(
+        "Safe read-only SQL explorer",
+        caption="Runs strictly read-only SELECT queries via MCP `run_diagnostic_query` (5s timeout, max 20 rows)",
+        icon=":material/terminal:",
+    ):
+        with st.form("readonly_sql_form", border=False):
+            sql_input = st.text_area(
+                "Read-only SELECT query",
+                key="explorer_sql",
+                height=110,
+            )
+            submitted_sql = st.form_submit_button(
+                "Run read-only query",
+                icon=":material/play_arrow:",
+                type="primary",
+            )
+
+        if submitted_sql:
+            st.session_state.explorer_sql_result = run_readonly_sql(sql_input, max_rows=20)
+
+        sql_res = st.session_state.explorer_sql_result
+        if sql_res is not None:
+            if not sql_res.get("passed"):
+                prefix = "Guardrail blocked query" if sql_res.get("blocked_by_guardrail") else "PostgreSQL error"
+                detail = f" (SQLSTATE {sql_res['sqlstate']})" if sql_res.get("sqlstate") else ""
+                st.error(
+                    f"{sql_res.get('error', 'Unknown error')}",
+                    title=f"{prefix}{detail}",
+                    icon=":material/gpp_bad:",
+                )
+            else:
+                st.success(
+                    f"Returned {sql_res.get('row_count_returned', 0)} row(s) in read-only mode.",
+                    icon=":material/check_circle:",
+                )
+                if sql_res.get("rows"):
+                    st.dataframe(
+                        pd.DataFrame(sql_res["rows"]),
+                        hide_index=True,
+                        width="stretch",
+                        alt="Result rows returned by read-only diagnostic SELECT query",
+                    )
 
 
 def render_evaluation_dashboard() -> None:
@@ -643,7 +853,12 @@ def render_evaluation_dashboard() -> None:
 def main() -> None:
     init_session_state()
     settings = get_settings()
-    render_sidebar(settings)
+    try:
+        live_tables_info = cached_live_tables()
+    except Exception as exc:
+        live_tables_info = {"error": str(exc), "tables": []}
+
+    render_sidebar(settings, live_tables_info)
     render_hero_banner()
 
     st.space("small")
@@ -652,12 +867,13 @@ def main() -> None:
         options=["Diagnose & repair", "Database explorer", "Evaluation metrics"],
         default="Diagnose & repair",
         label_visibility="collapsed",
+        key="active_workspace_view",
     )
 
     if active_view == "Diagnose & repair":
-        render_diagnose_workspace()
+        render_diagnose_workspace(live_tables_info)
     elif active_view == "Database explorer":
-        render_database_explorer()
+        render_database_explorer(live_tables_info)
     else:
         render_evaluation_dashboard()
 
